@@ -26,12 +26,14 @@ from fdllm.errors import (
     InvalidProviderResponse,
     LLMProviderError,
     LLMProviderRejected,
+    LLMResponseModelNameMismatch,
 )
 from fdllm.llmtypes import (
     LLMCallArgNames,
     LLMCaller,
     LLMMessage,
     OpenAIModelType,
+    ResponseValidationMode,
 )
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
@@ -1236,6 +1238,72 @@ def test_openai_error_line_status_code_decides_retryable(
     err = batch._parse_output_lines(text)["req-0"].Error
     assert type(err) is expected_cls
     assert err.retryable is retryable
+
+
+def test_batch_result_model_mismatch_becomes_error():
+    """call() runs _validate_response_model; batch results get the same check."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    caller.response_model_validation_mode = ResponseValidationMode.STRICT
+    client = _mock_openai_client(caller)
+    batch = caller.get_batch("batch_1", _msgs(2))
+
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status="completed", output_file_id="out-1", error_file_id=None
+    )
+    client.files.content.return_value = SimpleNamespace(
+        text="\n".join(
+            [
+                json.dumps(
+                    {
+                        "custom_id": "req-0",
+                        "response": {
+                            "status_code": 200,
+                            "body": _openai_completion_body(
+                                model=caller.Model.Api_Model_Name
+                            ),
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "custom_id": "req-1",
+                        "response": {
+                            "status_code": 200,
+                            "body": _openai_completion_body(
+                                text="served by another model",
+                                model="some-other-model",
+                            ),
+                        },
+                    }
+                ),
+            ]
+        )
+    )
+    results = batch.results()
+    assert results[0].Message.Message == "hello"
+    assert results[1].Message is None
+    assert isinstance(results[1].Error, LLMResponseModelNameMismatch)
+
+
+def test_batch_result_model_mismatch_allowed_by_mode():
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)  # ALLOW_ALL default
+    client = _mock_openai_client(caller)
+    batch = caller.get_batch("batch_1", _msgs(1))
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status="completed", output_file_id="out-1", error_file_id=None
+    )
+    client.files.content.return_value = SimpleNamespace(
+        text=json.dumps(
+            {
+                "custom_id": "req-0",
+                "response": {
+                    "status_code": 200,
+                    "body": _openai_completion_body(model="some-other-model"),
+                },
+            }
+        )
+    )
+    assert batch.results()[0].Message.Message == "hello"
 
 
 def test_format_output_failure_becomes_error_result():

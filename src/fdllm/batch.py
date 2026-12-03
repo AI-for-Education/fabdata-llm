@@ -176,6 +176,7 @@ class LLMBatch(ABC):
             message = self.Caller.format_output(
                 output, response_schema=self.Response_Schema
             )
+            self.Caller._validate_response_model(message)
             return LLMBatchResult(Custom_Id=custom_id, Message=message)
         except Exception as e:
             return LLMBatchResult(Custom_Id=custom_id, Error=e)
