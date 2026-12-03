@@ -19,6 +19,7 @@ from fdllm import (
     LLMBatchRequest,
     LLMBatchResult,
     LLMBatchStatus,
+    LLMBatchTimeoutError,
     OpenAICaller,
     load_batch,
 )
@@ -401,6 +402,47 @@ def test_batch_wait_terminal_failure_and_timeout():
     )
     with pytest.raises(TimeoutError):
         batch.wait(poll_interval=0.001, timeout=0.01)
+
+
+def test_batch_timeout_error_carries_handle(tmp_path):
+    """A timed-out job keeps running; the error must let callers reattach."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.return_value = SimpleNamespace(id="batch_1")
+    batch = caller.create_batch(_msgs(1))
+
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status="in_progress", output_file_id=None, error_file_id=None
+    )
+    with pytest.raises(LLMBatchTimeoutError) as exc_info:
+        caller.call_batch(_msgs(1), poll_interval=0.001, timeout=0.01)
+
+    # still a plain TimeoutError for except-TimeoutError callers, but the
+    # handle (id + requests + schema) comes along for save()/get_batch()
+    assert isinstance(exc_info.value, TimeoutError)
+    assert exc_info.value.batch.Id == "batch_1"
+
+    path = tmp_path / "job.json"
+    exc_info.value.batch.save(path)
+    loaded = load_batch(path, caller)
+    assert loaded.Id == "batch_1"
+    assert list(loaded.Requests) == ["req-0"]
+
+
+def test_abatch_timeout_error_carries_handle():
+    caller = _openai_acaller()
+    batch = caller.get_batch("batch_1", _msgs(1))
+    caller.AClient.batches.retrieve = AsyncMock(
+        return_value=SimpleNamespace(
+            status="in_progress", output_file_id=None, error_file_id=None
+        )
+    )
+    with pytest.raises(LLMBatchTimeoutError) as exc_info:
+        asyncio.run(
+            batch.await_completion(poll_interval=0.001, timeout=0.01)
+        )
+    assert exc_info.value.batch is batch
 
 
 def test_batch_save_and_load_roundtrip(tmp_path):

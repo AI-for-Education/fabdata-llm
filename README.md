@@ -407,6 +407,23 @@ out = caller.call_batch(requests, poll_interval=60, timeout=3600)
 # async: out = await caller.acall_batch(requests)
 ```
 
+A `timeout` in `call_batch()` does not cancel the job. It keeps running (and billing) provider-side. `call_batch()`/`wait()` raise `LLMBatchTimeoutError` (a `TimeoutError`) that carries the batch handle, so the job can be saved and re-attached instead of lost:
+
+```python
+from fdllm import LLMBatchTimeoutError, load_batch
+
+try:
+    out = caller.call_batch(requests, timeout=3600)
+except LLMBatchTimeoutError as e:
+    e.batch.save("batch_job.json")   # poll later with load_batch("batch_job.json")
+```
+
+Each `LLMBatchResult` carries either `Message` or `Error`. Errors are `LLMProviderError`s with a `retryable` flag that follows the same rules as `call()` retries: transient outcomes (5xx, `batch_expired`, `batch_cancelled`, Anthropic `overloaded_error`/`rate_limit_error`, cancelled or expired requests) come back `retryable=True`; request rejections (`invalid_request_error`, `invalid_prompt`, `context_length_exceeded`, ...) come back `False`. A collector can therefore resubmit just the retryable failures.
+
+Results are validated like `call()`: `response_schema` formats each response, and the response-model check (`response_model_validation_mode`) still runs — a response served by the wrong model, or one that cannot be parsed at all, becomes an `LLMResponseError` on that entry rather than an exception.
+
+For OpenAI and Google GenAI, `results()` on a terminal job (expired, cancelled, failed) returns whatever partial output exists — finished requests come back as messages, the rest as retryable "no result" errors. `results()` still raises `LLMBatchError` while a job is running.
+
 Some OpenAI-compatible providers expose the API interface without implementing the batch endpoint. `caller.check_batch_support()` (or `acheck_batch_support()`) pings the provider's read-only batch-list endpoint and returns a `BatchSupport` value: `SUPPORTED` when the route exists, `UNSUPPORTED` when the provider has no batch route (or the caller has no batch implementation), and `UNKNOWN` when the probe is inconclusive.
 
 ### Logging

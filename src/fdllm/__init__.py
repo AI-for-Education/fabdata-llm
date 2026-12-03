@@ -14,7 +14,13 @@ from .llmtypes import (
     LLMBatchResult,
     BatchSupport,
 )
-from .batch import LLMBatch, LLMBatchStatus, LLMBatchError, load_batch
+from .batch import (
+    LLMBatch,
+    LLMBatchStatus,
+    LLMBatchError,
+    LLMBatchTimeoutError,
+    load_batch,
+)
 from .chat import ChatController
 from .errors import (
     LLMResponseError,

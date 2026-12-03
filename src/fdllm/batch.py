@@ -48,6 +48,21 @@ class LLMBatchError(RuntimeError):
     non-completed terminal state."""
 
 
+class LLMBatchTimeoutError(TimeoutError):
+    """``wait()``/``await_completion()`` gave up before the job finished.
+
+    Carries the ``LLMBatch`` handle — the job keeps running provider-side, so
+    callers can ``err.batch.save()`` and re-attach later with ``load_batch()``
+    or ``caller.get_batch(err.batch.Id, ...)``.
+    """
+
+    def __init__(self, batch: "LLMBatch", status: "LLMBatchStatus", timeout):
+        self.batch = batch
+        super().__init__(
+            f"Batch {batch.Id} still '{status.value}' after {timeout}s"
+        )
+
+
 class LLMBatch(ABC):
     """Handle to a submitted provider batch job.
 
@@ -118,9 +133,7 @@ class LLMBatch(ABC):
                     f"Batch {self.Id} ended with status '{status.value}'"
                 )
             if deadline is not None and time.monotonic() + poll_interval > deadline:
-                raise TimeoutError(
-                    f"Batch {self.Id} still '{status.value}' after {timeout}s"
-                )
+                raise LLMBatchTimeoutError(self, status, timeout)
             self.logger.debug("batch %s status %s", self.Id, status)
             time.sleep(poll_interval)
 
@@ -143,9 +156,7 @@ class LLMBatch(ABC):
                     f"Batch {self.Id} ended with status '{status.value}'"
                 )
             if deadline is not None and time.monotonic() + poll_interval > deadline:
-                raise TimeoutError(
-                    f"Batch {self.Id} still '{status.value}' after {timeout}s"
-                )
+                raise LLMBatchTimeoutError(self, status, timeout)
             self.logger.debug("batch %s status %s", self.Id, status)
             await asyncio.sleep(poll_interval)
 
