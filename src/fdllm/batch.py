@@ -80,7 +80,12 @@ class LLMBatch(ABC):
 
     @abstractmethod
     def results(self) -> list[LLMBatchResult]:
-        """Per-request results in submission order; requires a completed job."""
+        """Per-request results in submission order.
+
+        Providers that keep partial output for terminal jobs (e.g. OpenAI)
+        return finished results plus synthesized errors for the rest;
+        otherwise a completed job is required.
+        """
 
     @abstractmethod
     async def aresults(self) -> list[LLMBatchResult]:
@@ -379,12 +384,20 @@ class OpenAIBatch(LLMBatch):
 
     def results(self) -> list[LLMBatchResult]:
         batch = self.Caller.Client.batches.retrieve(self.Id)
-        self._raise_unless_completed(self._map_status(batch.status))
+        status = self._map_status(batch.status)
+        if status not in _TERMINAL_STATUSES:
+            # still running; results are not available yet
+            self._raise_unless_completed(status)
+        # a terminal job (expired, cancelled, failed) can still have an
+        # output file with the requests that finished in time
         return self._collect(batch.output_file_id, batch.error_file_id)
 
     async def aresults(self) -> list[LLMBatchResult]:
         batch = await self.Caller.AClient.batches.retrieve(self.Id)
-        self._raise_unless_completed(self._map_status(batch.status))
+        status = self._map_status(batch.status)
+        if status not in _TERMINAL_STATUSES:
+            # still running; results are not available yet
+            self._raise_unless_completed(status)
         return await self._acollect(batch.output_file_id, batch.error_file_id)
 
     def cancel(self) -> None:
@@ -518,11 +531,15 @@ class GoogleGenAIBatch(LLMBatch):
     def _collect(self, dest) -> list[LLMBatchResult]:
         inlined = getattr(dest, "inlined_responses", None)
         if inlined is None:
-            raise LLMBatchError(
-                f"Batch {self.Id} wrote results to "
-                f"'{getattr(dest, 'file_name', None) or 'external storage'}', "
-                "which is not supported; submit with inlined requests"
-            )
+            file_name = getattr(dest, "file_name", None)
+            if file_name:
+                raise LLMBatchError(
+                    f"Batch {self.Id} wrote results to '{file_name}', "
+                    "which is not supported; submit with inlined requests"
+                )
+            # a terminal job with no destination has no results; every
+            # request falls back to a retryable "no result" error
+            return self._ordered({})
         by_id = {}
         custom_ids = list(self.Requests)
         for i, item in enumerate(inlined):
@@ -551,12 +568,19 @@ class GoogleGenAIBatch(LLMBatch):
 
     def results(self) -> list[LLMBatchResult]:
         job = self.Caller.Client.batches.get(name=self.Id)
-        self._raise_unless_completed(_google_status(job.state))
+        status = _google_status(job.state)
+        if status not in _TERMINAL_STATUSES:
+            # still running; results are not available yet
+            self._raise_unless_completed(status)
+        # a terminal job (failed, cancelled, expired) can still hold
+        # inlined responses for the requests that finished in time
         return self._collect(getattr(job, "dest", None))
 
     async def aresults(self) -> list[LLMBatchResult]:
         job = await self.Caller.Client.aio.batches.get(name=self.Id)
-        self._raise_unless_completed(_google_status(job.state))
+        status = _google_status(job.state)
+        if status not in _TERMINAL_STATUSES:
+            self._raise_unless_completed(status)
         return self._collect(getattr(job, "dest", None))
 
     def cancel(self) -> None:

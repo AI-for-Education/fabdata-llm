@@ -471,6 +471,49 @@ def test_get_batch_reattaches_handle():
     assert [r.Message.Message for r in batch.results()] == ["hello"]
 
 
+@pytest.mark.parametrize("status", ["expired", "cancelled", "failed"])
+def test_openai_results_returns_partial_results_on_terminal_status(status):
+    """An expired/cancelled/failed job still has an output file for the
+    requests that finished; unfinished ones get a retryable error."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    batch = caller.get_batch("batch_1", _msgs(2))
+
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status=status, output_file_id="out-1", error_file_id=None
+    )
+    client.files.content.return_value = SimpleNamespace(
+        text=json.dumps(
+            {
+                "custom_id": "req-0",
+                "response": {
+                    "status_code": 200,
+                    "body": _openai_completion_body(),
+                },
+            }
+        )
+    )
+    results = batch.results()
+    assert results[0].Message.Message == "hello"
+    assert isinstance(results[1].Error, LLMProviderError)
+    # the request never ran to completion; resubmitting it makes sense
+    assert results[1].Error.retryable is True
+
+
+@pytest.mark.parametrize(
+    "status", ["validating", "in_progress", "finalizing", "cancelling"]
+)
+def test_openai_results_raise_while_pending(status):
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    batch = caller.get_batch("batch_1", _msgs(1))
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status=status, output_file_id=None, error_file_id=None
+    )
+    with pytest.raises(LLMBatchError):
+        batch.results()
+
+
 def test_openai_batch_cancel():
     caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
     client = _mock_openai_client(caller)
@@ -1367,6 +1410,55 @@ def test_google_status_mapping():
             state=state, dest=None
         )
         assert batch.status() is expected
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "JOB_STATE_FAILED",
+        "JOB_STATE_CANCELLED",
+        "JOB_STATE_EXPIRED",
+    ],
+)
+def test_google_results_returns_partial_results_on_terminal_state(state):
+    """A terminal job can still hold inlined responses for the requests
+    that finished; unfinished ones get a retryable error."""
+    from google.genai import types
+
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("batches/123", _msgs(2))
+
+    caller.Client.batches.get.return_value = SimpleNamespace(
+        state=types.JobState[state],
+        dest=SimpleNamespace(
+            inlined_responses=[
+                types.InlinedResponse(
+                    response=_google_response("done"),
+                    metadata={"key": "req-0"},
+                ),
+            ]
+        ),
+    )
+    results = batch.results()
+    assert results[0].Message.Message == "done"
+    assert isinstance(results[1].Error, LLMProviderError)
+    assert results[1].Error.retryable is True
+
+
+def test_google_results_all_errors_when_no_dest():
+    """A failed job with no destination yields retryable errors, not a raise."""
+    from google.genai import types
+
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("batches/123", _msgs(2))
+    caller.Client.batches.get.return_value = SimpleNamespace(
+        state=types.JobState.JOB_STATE_FAILED, dest=None
+    )
+    results = batch.results()
+    assert all(isinstance(r.Error, LLMProviderError) for r in results)
+    assert all(r.Error.retryable is True for r in results)
 
 
 def test_google_batch_results_raise_for_file_dest():
