@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import LLM_BATCH_POLL_INTERVAL
-from .errors import LLMProviderError, provider_error
+from .errors import InvalidProviderResponse, LLMProviderError, provider_error
 from .llmtypes import LLMBatchRequest, LLMBatchResult, LLMCaller
 from .logging_utils import get_logger
 
@@ -252,6 +252,18 @@ _OPENAI_STATUSES = {
     "cancelled": LLMBatchStatus.CANCELLED,
 }
 
+_NON_RETRYABLE_OPENAI_ERROR_CODES = frozenset(
+    {
+        "invalid_request_error",
+        "invalid_prompt",
+        "context_length_exceeded",
+        "model_not_found",
+        "string_above_max_length",
+        "content_policy_violation",
+        "insufficient_quota",
+    }
+)
+
 
 class OpenAIBatch(LLMBatch):
     """OpenAI ``/v1/batches`` job (also used for the completions endpoint)."""
@@ -303,7 +315,12 @@ class OpenAIBatch(LLMBatch):
                     output = self._output_parser(response.get("body") or {})
                 except Exception as e:
                     by_id[custom_id] = LLMBatchResult(
-                        Custom_Id=custom_id, Error=e
+                        Custom_Id=custom_id,
+                        Error=InvalidProviderResponse(
+                            f"Batch result body did not parse: {e}",
+                            provider=self.provider,
+                            model=self.Caller.Model.Name,
+                        ),
                     )
                 else:
                     by_id[custom_id] = self._format_result(custom_id, output)
@@ -311,16 +328,23 @@ class OpenAIBatch(LLMBatch):
                 error = (response.get("body") or {}).get("error") or record.get(
                     "error"
                 )
-                message = (
-                    error.get("message")
-                    if isinstance(error, dict)
-                    else str(error)
+                if isinstance(error, dict):
+                    message = error.get("message")
+                    code = error.get("code")
+                else:
+                    message, code = str(error), None
+
+                retryable = (
+                    code not in _NON_RETRYABLE_OPENAI_ERROR_CODES
+                    if isinstance(code, str)
+                    else None
                 )
                 by_id[custom_id] = LLMBatchResult(
                     Custom_Id=custom_id,
                     Error=provider_error(
                         message or "Batch request failed",
-                        code=status_code,
+                        code=status_code if isinstance(status_code, int) else code,
+                        retryable=retryable,
                         provider=self.provider,
                         model=self.Caller.Model.Name,
                     ),
@@ -376,6 +400,19 @@ _ANTHROPIC_STATUSES = {
     "ended": LLMBatchStatus.COMPLETED,
 }
 
+_ANTHROPIC_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "billing_error": 403,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "timeout_error": 408,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "overloaded_error": 529,
+}
+
 
 class AnthropicBatch(LLMBatch):
     """Anthropic Message Batches job."""
@@ -410,14 +447,15 @@ class AnthropicBatch(LLMBatch):
         if result_type == "errored":
             error = getattr(result, "error", None)
             inner = getattr(error, "error", error)
+            error_type = getattr(inner, "type", None)
             return LLMBatchResult(
                 Custom_Id=custom_id,
-                Error=LLMProviderError(
+                Error=provider_error(
                     getattr(inner, "message", None) or "Batch request errored",
+                    code=_ANTHROPIC_ERROR_STATUS.get(error_type),
                     provider=self.provider,
                     model=self.Caller.Model.Name,
-                    details={"type": getattr(inner, "type", None)},
-                    retryable=False,
+                    details={"type": error_type},
                 ),
             )
         return LLMBatchResult(
@@ -426,7 +464,7 @@ class AnthropicBatch(LLMBatch):
                 f"Batch request {result_type}",
                 provider=self.provider,
                 model=self.Caller.Model.Name,
-                retryable=result_type == "expired",
+                retryable=result_type in ("canceled", "expired"),
             ),
         )
 
@@ -497,13 +535,12 @@ class GoogleGenAIBatch(LLMBatch):
             if error is not None:
                 by_id[custom_id] = LLMBatchResult(
                     Custom_Id=custom_id,
-                    Error=LLMProviderError(
+                    Error=provider_error(
                         getattr(error, "message", None)
                         or "Batch request failed",
+                        code=getattr(error, "code", None),
                         provider=self.provider,
                         model=self.Caller.Model.Name,
-                        details={"code": getattr(error, "code", None)},
-                        retryable=False,
                     ),
                 )
             else:

@@ -22,7 +22,11 @@ from fdllm import (
     OpenAICaller,
     load_batch,
 )
-from fdllm.errors import LLMProviderError
+from fdllm.errors import (
+    InvalidProviderResponse,
+    LLMProviderError,
+    LLMProviderRejected,
+)
 from fdllm.llmtypes import (
     LLMCallArgNames,
     LLMCaller,
@@ -701,6 +705,43 @@ def test_google_batch_results():
     assert isinstance(results[1].Error, LLMProviderError)
 
 
+@pytest.mark.parametrize(
+    "code, expected_cls, retryable",
+    [
+        (429, LLMProviderError, True),
+        (503, LLMProviderError, True),
+        (400, LLMProviderRejected, False),
+        (None, LLMProviderError, True),
+    ],
+)
+def test_google_batch_error_code_decides_retryable(
+    code, expected_cls, retryable
+):
+    from google.genai import types
+
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.batches.create.return_value = SimpleNamespace(
+        name="batches/123"
+    )
+    batch = caller.create_batch(_msgs(1))
+    caller.Client.batches.get.return_value = SimpleNamespace(
+        state=types.JobState.JOB_STATE_SUCCEEDED,
+        dest=SimpleNamespace(
+            inlined_responses=[
+                types.InlinedResponse(
+                    response=None,
+                    metadata={"key": "req-0"},
+                    error=SimpleNamespace(code=code, message="failed"),
+                ),
+            ]
+        ),
+    )
+    err = batch.results()[0].Error
+    assert type(err) is expected_cls
+    assert err.retryable is retryable
+
+
 def test_google_batch_results_raise_when_not_completed():
     from google.genai import types
 
@@ -1092,9 +1133,66 @@ def test_openai_parse_output_lines_error_shapes():
     assert "record bad" in str(by_id["req-1"].Error)
 
     assert by_id["req-2"].Message is None
-    assert by_id["req-2"].Error is not None
+    assert isinstance(by_id["req-2"].Error, InvalidProviderResponse)
+    assert by_id["req-2"].Error.retryable is False
 
     assert isinstance(by_id["req-3"].Error, LLMProviderError)
+
+
+@pytest.mark.parametrize(
+    "code, expected_cls, retryable",
+    [
+        ("batch_expired", LLMProviderError, True),
+        ("batch_cancelled", LLMProviderError, True),
+        ("server_error", LLMProviderError, True),
+        ("rate_limit_exceeded", LLMProviderError, True),
+        ("invalid_prompt", LLMProviderError, False),
+        ("invalid_request_error", LLMProviderError, False),
+        ("context_length_exceeded", LLMProviderError, False),
+        ("insufficient_quota", LLMProviderError, False),
+    ],
+)
+def test_openai_error_line_code_decides_retryable(code, expected_cls, retryable):
+    """Error lines without a status code are judged by error.code."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("batch_1", _msgs(1))
+
+    text = json.dumps(
+        {
+            "custom_id": "req-0",
+            "response": {"status_code": None, "body": None},
+            "error": {"code": code, "message": "failed"},
+        }
+    )
+    err = batch._parse_output_lines(text)["req-0"].Error
+    assert type(err) is expected_cls
+    assert err.retryable is retryable
+
+
+@pytest.mark.parametrize(
+    "status_code, expected_cls, retryable",
+    [(429, LLMProviderError, True), (503, LLMProviderError, True), (400, LLMProviderRejected, False)],
+)
+def test_openai_error_line_status_code_decides_retryable(
+    status_code, expected_cls, retryable
+):
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("batch_1", _msgs(1))
+
+    text = json.dumps(
+        {
+            "custom_id": "req-0",
+            "response": {
+                "status_code": status_code,
+                "body": {"error": {"message": "failed"}},
+            },
+        }
+    )
+    err = batch._parse_output_lines(text)["req-0"].Error
+    assert type(err) is expected_cls
+    assert err.retryable is retryable
 
 
 def test_format_output_failure_becomes_error_result():
@@ -1202,7 +1300,50 @@ def test_anthropic_batch_results_expired_and_canceled():
     # expired requests may be worth resubmitting
     assert results[0].Error.retryable is True
     assert isinstance(results[1].Error, LLMProviderError)
-    assert results[1].Error.retryable is False
+    # resending a canceled request is harmless
+    assert results[1].Error.retryable is True
+
+
+@pytest.mark.parametrize(
+    "error_type, retryable",
+    [
+        ("overloaded_error", True),
+        ("api_error", True),
+        ("rate_limit_error", True),
+        ("timeout_error", True),
+        ("invalid_request_error", False),
+        ("authentication_error", False),
+        ("permission_error", False),
+        ("not_found_error", False),
+        (None, True),
+    ],
+)
+def test_anthropic_errored_retryable_depends_on_type(error_type, retryable):
+    caller = ClaudeCaller(DEFAULT_CLAUDE_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("msgbatch_1", _msgs(1))
+
+    caller.Client.beta.messages.batches.retrieve.return_value = (
+        SimpleNamespace(processing_status="ended")
+    )
+    caller.Client.beta.messages.batches.results.return_value = iter(
+        [
+            SimpleNamespace(
+                custom_id="req-0",
+                result=SimpleNamespace(
+                    type="errored",
+                    error=SimpleNamespace(
+                        error=SimpleNamespace(type=error_type, message="bad")
+                    ),
+                ),
+            ),
+        ]
+    )
+    err = batch.results()[0].Error
+    assert isinstance(err, LLMProviderError)
+    assert err.retryable is retryable
+    if error_type is not None:
+        assert err.details["type"] == error_type
 
 
 # ===== Google status mapping and result edge cases =====

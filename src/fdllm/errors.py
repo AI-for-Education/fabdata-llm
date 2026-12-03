@@ -167,10 +167,11 @@ def provider_error(message: str, code: Any = None, **kwargs) -> LLMProviderError
 
     The code is read as an HTTP status code; a missing or non-integer code is retried.
     """
+    details = kwargs.pop("details", None) or {}
     code = code if isinstance(code, int) and not isinstance(code, bool) else None
     rejected = code is not None and not is_retryable_status(code)
     error_cls = LLMProviderRejected if rejected else LLMProviderError
-    return error_cls(message, details={"code": code}, **kwargs)
+    return error_cls(message, details={"code": code, **details}, **kwargs)
 
 
 class LLMResponseModelNameMismatch(LLMResponseError):
