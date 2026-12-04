@@ -90,7 +90,9 @@ class OpenAICaller(LLMCaller):
 
     Supports_Batch: ClassVar[bool] = True
 
-    _batch_url: ClassVar[str] = "/v1/chat/completions"
+    # the endpoint used in batch request lines and batches.create(); Azure
+    # uses deployment-scoped "/chat/completions", OpenAI "/v1/chat/completions"
+    Batch_Url: str = "/v1/chat/completions"
     _batch_output_parser: ClassVar = staticmethod(ChatCompletion.model_validate)
 
     def __init__(self, model: str):
@@ -101,9 +103,11 @@ class OpenAICaller(LLMCaller):
         if Modtype in [OpenAIModelType, VertexAIModelType]:
             client = OpenAI(**client_args)
             aclient = AsyncOpenAI(**client_args)
+            batch_url = "/v1/chat/completions"
         elif Modtype in [AzureOpenAIModelType]:
             client = AzureOpenAI(azure_deployment=model, **client_args)
             aclient = AsyncAzureOpenAI(azure_deployment=model, **client_args)
+            batch_url = "/chat/completions"
 
         call_arg_names = LLMCallArgNames(
             Model="model",
@@ -122,6 +126,7 @@ class OpenAICaller(LLMCaller):
             Token_Limit_Completion=model_.Token_Limit_Completion,
             Client=client,
             AClient=aclient,
+            Batch_Url=batch_url,
         )
 
     def format_message(self, message: LLMMessage):
@@ -293,7 +298,7 @@ class OpenAICaller(LLMCaller):
                 {
                     "custom_id": req.Custom_Id,
                     "method": "POST",
-                    "url": self._batch_url,
+                    "url": self.Batch_Url,
                     "body": self._batch_request_body(
                         req.Messages, max_tokens, response_schema, kwargs
                     ),
@@ -321,7 +326,7 @@ class OpenAICaller(LLMCaller):
         )
         batch = self.Client.batches.create(
             input_file_id=input_file.id,
-            endpoint=self._batch_url,
+            endpoint=self.Batch_Url,
             completion_window=completion_window,
         )
         return self.get_batch(batch.id, reqs, response_schema)
@@ -345,7 +350,7 @@ class OpenAICaller(LLMCaller):
         )
         batch = await self.AClient.batches.create(
             input_file_id=input_file.id,
-            endpoint=self._batch_url,
+            endpoint=self.Batch_Url,
             completion_window=completion_window,
         )
         return self.get_batch(batch.id, reqs, response_schema)
@@ -444,7 +449,7 @@ def _gpt_common_fmt_output(output, latency, model=None):
 class OpenAICompletionsCaller(OpenAICaller):
     """OpenAI Completions API caller that uses the legacy completions endpoint instead of chat completions."""
 
-    _batch_url: ClassVar[str] = "/v1/completions"
+    Batch_Url: str = "/v1/completions"
     _batch_output_parser: ClassVar = staticmethod(Completion.model_validate)
 
     def __init__(self, model: str):

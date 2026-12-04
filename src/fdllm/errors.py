@@ -210,10 +210,11 @@ def classify_probe_error(exc: BaseException) -> str:
     """Classify a failed read-only probe (e.g. a batch list call) by HTTP
     status into ``"supported"``, ``"unsupported"`` or ``"unknown"``.
 
-    404/405/501 mean the provider has no such route. 400/401/403 mean the
-    route exists — the request was validated, or the key lacks permission;
-    submitting may still fail for auth. Anything else (5xx, connection
-    errors, SDK-internal errors) is inconclusive.
+    404/405/501 mean the provider has no such route. 400/403 mean the
+    request was routed and understood — submitting may still fail for auth
+    or quota. 401 means the key was rejected, which on auth-first providers
+    happens before routing and says nothing about the route — inconclusive,
+    like 5xx and connection errors.
     """
     status = getattr(exc, "status_code", None)
     if status is None:
@@ -221,7 +222,7 @@ def classify_probe_error(exc: BaseException) -> str:
         status = getattr(exc, "code", None)
     if not isinstance(status, int) or isinstance(status, bool):
         return "unknown"
-    if status in (400, 401, 403):
+    if status in (400, 403):
         return "supported"
     if status in (404, 405, 501):
         return "unsupported"

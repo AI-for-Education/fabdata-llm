@@ -151,6 +151,10 @@ def test_check_batch_support_classifies_errors():
     caller.Client.batches.list.side_effect = _status_error(403)
     assert caller.check_batch_support() is BatchSupport.SUPPORTED
 
+    # a rejected key tells us nothing about the route
+    caller.Client.batches.list.side_effect = _status_error(401)
+    assert caller.check_batch_support() is BatchSupport.UNKNOWN
+
     # transient/inconclusive
     caller.Client.batches.list.side_effect = _status_error(503)
     assert caller.check_batch_support() is BatchSupport.UNKNOWN
