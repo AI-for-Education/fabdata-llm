@@ -1667,6 +1667,8 @@ def test_google_status_mapping():
         caller.Client.batches.get.return_value = SimpleNamespace(
             state=state, dest=None
         )
+        # a fresh handle each time: a terminal job is cached (immutable)
+        batch = caller.get_batch("batches/123", _msgs(1))
         assert batch.status() is expected
 
 
@@ -2059,3 +2061,46 @@ def test_google_create_batch_inline_size_limit(monkeypatch):
     )
     with pytest.raises(ValueError, match="inlined"):
         caller.create_batch(_msgs(1))
+
+
+def test_google_terminal_job_is_fetched_once():
+    """batches.get carries all inlined responses — a terminal job is
+    reused instead of re-downloaded by results()."""
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.batches.create.return_value = SimpleNamespace(
+        name="batches/123"
+    )
+    batch = caller.create_batch(_msgs(1))
+
+    from google.genai import types as _t
+
+    job = SimpleNamespace(
+        state=_t.JobState.JOB_STATE_SUCCEEDED,
+        dest=SimpleNamespace(
+            inlined_responses=[
+                SimpleNamespace(
+                    metadata={"key": "req-0"},
+                    response=_google_response("hi"),
+                )
+            ]
+        ),
+    )
+    caller.Client.batches.get.return_value = job
+
+    assert batch.status() is LLMBatchStatus.COMPLETED
+    results = batch.results()
+    results2 = batch.results()
+    assert caller.Client.batches.get.call_count == 1
+    assert results[0].Message.Message == "hi"
+    assert results2[0].Message.Message == "hi"
+
+    # a non-terminal job is NOT cached: status() polls afresh
+    batch2 = caller.get_batch("batches/456", _msgs(1))
+    caller.Client.batches.get.side_effect = [
+        SimpleNamespace(state=_t.JobState.JOB_STATE_PENDING),
+        SimpleNamespace(state=_t.JobState.JOB_STATE_SUCCEEDED, dest=None),
+    ]
+    assert batch2.status() is LLMBatchStatus.PENDING
+    assert batch2.status() is LLMBatchStatus.COMPLETED
+    assert caller.Client.batches.get.call_count == 3

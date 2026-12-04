@@ -700,15 +700,34 @@ class GoogleGenAIBatch(LLMBatch):
 
     provider = "google"
 
+    def _job(self):
+        """The last fetched job, refreshed while it is non-terminal.
+
+        ``batches.get`` returns every inlined response once the job is
+        done, so a terminal job is cached and reused — it is immutable.
+        """
+        job = getattr(self, "_last_job", None)
+        if job is None or _google_status(job.state) not in _TERMINAL_STATUSES:
+            job = _retrying(
+                lambda: self.Caller.Client.batches.get(name=self.Id)
+            )
+            self._last_job = job
+        return job
+
+    async def _ajob(self):
+        job = getattr(self, "_last_job", None)
+        if job is None or _google_status(job.state) not in _TERMINAL_STATUSES:
+            job = await _aretrying(
+                lambda: self.Caller.Client.aio.batches.get(name=self.Id)
+            )
+            self._last_job = job
+        return job
+
     def status(self) -> LLMBatchStatus:
-        job = _retrying(lambda: self.Caller.Client.batches.get(name=self.Id))
-        return _google_status(job.state)
+        return _google_status(self._job().state)
 
     async def astatus(self) -> LLMBatchStatus:
-        job = await _aretrying(
-            lambda: self.Caller.Client.aio.batches.get(name=self.Id)
-        )
-        return _google_status(job.state)
+        return _google_status((await self._ajob()).state)
 
     def _collect(self, dest) -> list[LLMBatchResult]:
         inlined = getattr(dest, "inlined_responses", None)
@@ -749,7 +768,7 @@ class GoogleGenAIBatch(LLMBatch):
         return self._ordered(by_id)
 
     def results(self) -> list[LLMBatchResult]:
-        job = _retrying(lambda: self.Caller.Client.batches.get(name=self.Id))
+        job = self._job()
         status = _google_status(job.state)
         if status not in _TERMINAL_STATUSES:
             # still running; results are not available yet
@@ -759,9 +778,7 @@ class GoogleGenAIBatch(LLMBatch):
         return self._collect(getattr(job, "dest", None))
 
     async def aresults(self) -> list[LLMBatchResult]:
-        job = await _aretrying(
-            lambda: self.Caller.Client.aio.batches.get(name=self.Id)
-        )
+        job = await self._ajob()
         status = _google_status(job.state)
         if status not in _TERMINAL_STATUSES:
             self._raise_unless_completed(status)
