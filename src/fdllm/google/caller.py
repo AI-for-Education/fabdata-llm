@@ -372,6 +372,7 @@ class GoogleGenAICaller(LLMCaller):
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
         display_name: str | None = None,
+        tag: str | None = None,
         **kwargs,
     ) -> GoogleGenAIBatch:
         reqs = self._coerce_batch_requests(requests)
@@ -382,6 +383,7 @@ class GoogleGenAICaller(LLMCaller):
             for req in reqs
         ]
         create_kwargs = {}
+        display_name = display_name or tag
         if display_name is not None:
             create_kwargs["display_name"] = display_name
         job = self.Client.batches.create(
@@ -395,6 +397,7 @@ class GoogleGenAICaller(LLMCaller):
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
         display_name: str | None = None,
+        tag: str | None = None,
         **kwargs,
     ) -> GoogleGenAIBatch:
         reqs = self._coerce_batch_requests(requests)
@@ -405,6 +408,7 @@ class GoogleGenAICaller(LLMCaller):
             for req in reqs
         ]
         create_kwargs = {}
+        display_name = display_name or tag
         if display_name is not None:
             create_kwargs["display_name"] = display_name
         job = await self.Client.aio.batches.create(

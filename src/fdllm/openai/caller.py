@@ -313,6 +313,7 @@ class OpenAICaller(LLMCaller):
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
         completion_window: str = "24h",
+        tag: str | None = None,
         **kwargs,
     ) -> OpenAIBatch:
         reqs = self._coerce_batch_requests(requests)
@@ -324,10 +325,12 @@ class OpenAICaller(LLMCaller):
             ),
             purpose="batch",
         )
+        create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
         batch = self.Client.batches.create(
             input_file_id=input_file.id,
             endpoint=self.Batch_Url,
             completion_window=completion_window,
+            **create_kwargs,
         )
         return self.get_batch(batch.id, reqs, response_schema)
 
@@ -337,6 +340,7 @@ class OpenAICaller(LLMCaller):
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
         completion_window: str = "24h",
+        tag: str | None = None,
         **kwargs,
     ) -> OpenAIBatch:
         reqs = self._coerce_batch_requests(requests)
@@ -348,10 +352,12 @@ class OpenAICaller(LLMCaller):
             ),
             purpose="batch",
         )
+        create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
         batch = await self.AClient.batches.create(
             input_file_id=input_file.id,
             endpoint=self.Batch_Url,
             completion_window=completion_window,
+            **create_kwargs,
         )
         return self.get_batch(batch.id, reqs, response_schema)
 

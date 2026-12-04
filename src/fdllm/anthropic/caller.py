@@ -364,7 +364,9 @@ class ClaudeCaller(LLMCaller):
         }
         return params, betas
 
-    def _batch_create_kwargs(self, requests, max_tokens, response_schema, kwargs):
+    def _batch_create_kwargs(
+        self, requests, max_tokens, response_schema, tag, kwargs
+    ):
         # merge "betas" (from kwargs or Model.Call_Args) into the
         # create-level betas argument; remaining kwargs are call args
         betas = list(kwargs.pop("betas", None) or [])
@@ -373,6 +375,12 @@ class ClaudeCaller(LLMCaller):
             params, req_betas = self._batch_request_params(
                 req.Messages, max_tokens, response_schema, kwargs
             )
+            if tag is not None:
+                # the batch API has no create-level metadata; the only
+                # label channel is per-request metadata.user_id
+                metadata = dict(params.get("metadata") or {})
+                metadata.setdefault("user_id", tag)
+                params["metadata"] = metadata
             for beta in req_betas:
                 if beta not in betas:
                     betas.append(beta)
@@ -387,11 +395,14 @@ class ClaudeCaller(LLMCaller):
         requests,
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
+        tag: str | None = None,
         **kwargs,
     ) -> AnthropicBatch:
         reqs = self._coerce_batch_requests(requests)
         batch = self.Client.beta.messages.batches.create(
-            **self._batch_create_kwargs(reqs, max_tokens, response_schema, kwargs)
+            **self._batch_create_kwargs(
+                reqs, max_tokens, response_schema, tag, kwargs
+            )
         )
         return self.get_batch(batch.id, reqs, response_schema)
 
@@ -400,11 +411,14 @@ class ClaudeCaller(LLMCaller):
         requests,
         max_tokens=LLM_DEFAULT_MAX_TOKENS,
         response_schema=None,
+        tag: str | None = None,
         **kwargs,
     ) -> AnthropicBatch:
         reqs = self._coerce_batch_requests(requests)
         batch = await self.AClient.beta.messages.batches.create(
-            **self._batch_create_kwargs(reqs, max_tokens, response_schema, kwargs)
+            **self._batch_create_kwargs(
+                reqs, max_tokens, response_schema, tag, kwargs
+            )
         )
         return self.get_batch(batch.id, reqs, response_schema)
 

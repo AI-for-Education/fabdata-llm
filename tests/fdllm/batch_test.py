@@ -262,6 +262,24 @@ def test_openai_create_batch_uploads_jsonl_and_creates_batch():
     assert set(batch.Requests) == {"req-0", "req-1"}
 
 
+def test_openai_create_batch_tag():
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.return_value = SimpleNamespace(id="batch_1")
+
+    caller.create_batch(_msgs(1), tag="eval-run-42")
+
+    _, create_kwargs = client.batches.create.call_args
+    assert create_kwargs["metadata"] == {"tag": "eval-run-42"}
+    # the tag must not leak into the request body
+    line = json.loads(
+        client.files.create.call_args.kwargs["file"][1].decode()
+    )
+    assert "tag" not in line["body"]
+    assert "metadata" not in line["body"]
+
+
 def test_openai_batch_status_and_results():
     caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
     client = _mock_openai_client(caller)
@@ -689,6 +707,31 @@ def test_anthropic_create_batch_params():
     assert batch.Id == "msgbatch_1"
 
 
+def test_anthropic_create_batch_tag():
+    """Anthropic has no batch-level metadata; the tag goes to each
+    request's metadata.user_id without stomping an existing one."""
+    caller = ClaudeCaller(DEFAULT_CLAUDE_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.beta.messages.batches.create.return_value = SimpleNamespace(
+        id="msgbatch_1"
+    )
+
+    caller.create_batch(_msgs(2), tag="eval-run-42")
+
+    _, kwargs = caller.Client.beta.messages.batches.create.call_args
+    for req in kwargs["requests"]:
+        assert req["params"]["metadata"] == {"user_id": "eval-run-42"}
+
+    # an explicit user_id wins over the tag
+    caller.create_batch(
+        _msgs(1), tag="tag-user", metadata={"user_id": "explicit"}
+    )
+    _, kwargs = caller.Client.beta.messages.batches.create.call_args
+    assert kwargs["requests"][0]["params"]["metadata"] == {
+        "user_id": "explicit"
+    }
+
+
 def test_anthropic_batch_results_succeeded_and_errored():
     caller = ClaudeCaller(DEFAULT_CLAUDE_MODEL)
     caller.Client = MagicMock()
@@ -823,6 +866,24 @@ def test_google_create_batch_inlined_requests():
     assert req.config.max_output_tokens == 77
     assert req.contents[0].parts[0].text == "hi"
     assert batch.Id == "batches/123"
+
+
+def test_google_create_batch_tag():
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.batches.create.return_value = SimpleNamespace(
+        name="batches/123"
+    )
+
+    # the unified `tag` name maps to display_name
+    caller.create_batch(_msgs(1), tag="eval-run-42")
+    _, kwargs = caller.Client.batches.create.call_args
+    assert kwargs["display_name"] == "eval-run-42"
+
+    # native display_name still works and wins over tag
+    caller.create_batch(_msgs(1), display_name="native", tag="ignored")
+    _, kwargs = caller.Client.batches.create.call_args
+    assert kwargs["display_name"] == "native"
 
 
 def test_google_batch_results():
