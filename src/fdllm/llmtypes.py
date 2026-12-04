@@ -4,6 +4,7 @@ import base64
 import datetime
 import logging
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -84,6 +85,11 @@ class LLMModelType(BaseModel):
             self._default_client_args, model_config.get("Client_Args", {})
         )
         self._set_api_key_from_env()
+
+    @property
+    def Slug(self) -> str:
+        """Filename-safe version of ``Name`` (e.g. for ``batch.save()`` files)."""
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", self.Name or "")
 
     @classmethod
     def model_types(cls) -> dict[str, type[LLMModelType]]:
@@ -264,6 +270,8 @@ class LLMImage(BaseModel):
         im = self.Img
         if im is None:
             return
+        if isinstance(im, Path):
+            im = Image.open(im)
         detail = self.Detail
         width, height = im.size
         if detail == "low":

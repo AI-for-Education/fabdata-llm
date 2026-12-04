@@ -32,6 +32,8 @@ from fdllm.errors import (
 from fdllm.llmtypes import (
     LLMCallArgNames,
     LLMCaller,
+    LLMDocument,
+    LLMImage,
     LLMMessage,
     OpenAIModelType,
     ResponseValidationMode,
@@ -454,10 +456,15 @@ def test_batch_save_and_load_roundtrip(tmp_path):
 
     path = tmp_path / "job.json"
     batch.save(path)
-    data = json.loads(path.read_text())
-    assert data["model"] == DEFAULT_OPENAI_MODEL
-    assert data["batch_id"] == "batch_1"
-    assert data["response_schema"] == "fdllm.llmtypes:LLMMessage"
+    lines = path.read_text().splitlines()
+    header = json.loads(lines[0])
+    assert header["model"] == DEFAULT_OPENAI_MODEL
+    assert header["batch_id"] == "batch_1"
+    assert header["response_schema"] == "fdllm.llmtypes:LLMMessage"
+    assert [json.loads(l)["Custom_Id"] for l in lines[1:]] == [
+        "req-0",
+        "req-1",
+    ]
 
     # re-attach through the saved file; get_caller resolves the model
     loaded = load_batch(path)
@@ -489,6 +496,67 @@ def test_batch_save_and_load_roundtrip(tmp_path):
         "hello",
         "hello",
     ]
+
+
+def test_batch_save_drops_media_payloads(tmp_path):
+    """Image/document bytes are not saved; url/filename descriptors are."""
+    from PIL import Image
+
+    img_path = tmp_path / "pic.png"
+    Image.new("RGB", (64, 64), "blue").save(img_path)
+    doc_path = tmp_path / "doc.pdf"
+    doc_path.write_bytes(b"real pdf bytes")
+
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.return_value = SimpleNamespace(id="batch_1")
+    batch = caller.create_batch(
+        [
+            LLMMessage(
+                Role="user",
+                Message="look",
+                Images=[
+                    LLMImage(Img=img_path),
+                    LLMImage(Url="https://x/y.png", Detail="high"),
+                ],
+                Documents=[LLMDocument(Path=doc_path)],
+            )
+        ]
+    )
+
+    path = tmp_path / "job.json"
+    batch.save(path)
+    saved = path.read_text()
+    # descriptors only — no media bytes, not even a file copy
+    assert "real pdf bytes" not in saved
+    assert len(saved) < 2000
+
+    loaded = load_batch(path, caller)
+    msg = loaded.Requests["req-0"].Messages[0]
+    assert msg.Message == "look"
+    # placeholders keep count/urls/detail; payloads are gone
+    assert [i.Img for i in msg.Images] == [None, None]
+    assert msg.Images[1].Url == "https://x/y.png"
+    assert msg.Images[1].Detail == "high"
+    assert msg.Documents[0].Data is None
+    assert msg.Documents[0].Filename == "doc.pdf"
+
+
+def test_batch_save_is_atomic(tmp_path):
+    """A failed save leaves neither the target file nor a temp file."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.return_value = SimpleNamespace(id="batch_1")
+    batch = caller.create_batch(_msgs(1))
+
+    path = tmp_path / "job.json"
+    with patch("json.dumps", side_effect=[json.dumps({}), TypeError("boom")]):
+        with pytest.raises(TypeError):
+            batch.save(path)
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_get_batch_reattaches_handle():
@@ -1627,7 +1695,9 @@ def test_save_and_load_batch_without_schema(tmp_path):
 
     path = tmp_path / "job.json"
     batch.save(path)
-    assert json.loads(path.read_text())["response_schema"] is None
+    assert json.loads(path.read_text().splitlines()[0])[
+        "response_schema"
+    ] is None
 
     loaded = load_batch(path, caller)
     assert loaded.Id == "batch_1"
@@ -1637,21 +1707,23 @@ def test_save_and_load_batch_without_schema(tmp_path):
 def test_load_batch_unresolvable_schema(tmp_path, caplog):
     path = tmp_path / "job.json"
     path.write_text(
-        json.dumps(
-            {
-                "provider": "openai",
-                "model": DEFAULT_OPENAI_MODEL,
-                "batch_id": "batch_9",
-                "requests": [
+        "\n".join(
+            [
+                json.dumps(
                     {
-                        "Messages": [
-                            {"Role": "user", "Message": "hi"}
-                        ],
+                        "provider": "openai",
+                        "model": DEFAULT_OPENAI_MODEL,
+                        "batch_id": "batch_9",
+                        "response_schema": "no_such_module:Missing",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "Messages": [{"Role": "user", "Message": "hi"}],
                         "Custom_Id": "req-0",
                     }
-                ],
-                "response_schema": "no_such_module:Missing",
-            }
+                ),
+            ]
         )
     )
     loaded = load_batch(path, OpenAICaller(DEFAULT_OPENAI_MODEL))

@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from enum import Enum
@@ -21,7 +23,14 @@ from typing import Any
 
 from .constants import LLM_BATCH_POLL_INTERVAL
 from .errors import InvalidProviderResponse, LLMProviderError, provider_error
-from .llmtypes import LLMBatchRequest, LLMBatchResult, LLMCaller
+from .llmtypes import (
+    LLMBatchRequest,
+    LLMBatchResult,
+    LLMCaller,
+    LLMDocument,
+    LLMImage,
+    LLMMessage,
+)
 from .logging_utils import get_logger
 
 
@@ -193,25 +202,89 @@ class LLMBatch(ABC):
             return LLMBatchResult(Custom_Id=custom_id, Error=e)
 
     def save(self, path) -> None:
-        """Write everything needed to re-attach to this job as JSON.
+        """Write everything needed to re-attach to this job, as JSONL.
 
         Persist the model name, batch id, requests and response schema so a
-        later process can recover the handle with ``load_batch(path)``.
+        later process can recover the handle with ``load_batch(path)``. The
+        first line is the job header, then one request per line; the file is
+        written to a temporary name and renamed, so a crash mid-save cannot
+        leave a truncated file behind.
         """
-        Path(path).write_text(
-            json.dumps(
-                {
-                    "provider": self.provider,
-                    "model": self.Caller.Model.Name,
-                    "batch_id": self.Id,
-                    "requests": [
-                        req.model_dump(mode="json")
-                        for req in self.Requests.values()
-                    ],
-                    "response_schema": _schema_ref(self.Response_Schema),
-                }
-            )
+        path = Path(path)
+        header = json.dumps(
+            {
+                "provider": self.provider,
+                "model": self.Caller.Model.Name,
+                "batch_id": self.Id,
+                "response_schema": _schema_ref(self.Response_Schema),
+            }
         )
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        )
+        try:
+            with tmp as f:
+                f.write(header + "\n")
+                for req in self.Requests.values():
+                    f.write(json.dumps(_request_for_save(req)) + "\n")
+            os.replace(tmp.name, path)
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
+
+
+def _message_for_save(msg: LLMMessage) -> dict:
+    """model_dump minus media payloads — images and documents are recorded
+    as descriptors only (url, filename); their bytes are not in the file."""
+    d = msg.model_dump(mode="json", exclude={"Images", "Documents"})
+    if msg.Images:
+        d["Images"] = [
+            {"Url": img.Url, "Detail": img.Detail} for img in msg.Images
+        ]
+    if msg.Documents:
+        d["Documents"] = [
+            {
+                "Path": str(doc.Path_) if doc.Path_ is not None else None,
+                "Filename": doc.get_filename(),
+            }
+            for doc in msg.Documents
+        ]
+    return d
+
+
+def _request_for_save(req: LLMBatchRequest) -> dict:
+    return {
+        "Custom_Id": req.Custom_Id,
+        "Messages": [_message_for_save(m) for m in req.Messages],
+    }
+
+
+def _message_from_save(d: dict) -> LLMMessage:
+    d = dict(d)
+    if d.get("Images"):
+        # media bytes are not saved: a URL keeps its reference, an uploaded
+        # image degrades to a url-less placeholder
+        d["Images"] = [
+            LLMImage(Url=i.get("Url"), Detail=i.get("Detail", "low"))
+            for i in d["Images"]
+        ]
+    if d.get("Documents"):
+        d["Documents"] = [
+            LLMDocument(Filename=doc.get("Filename"))
+            for doc in d["Documents"]
+        ]
+    return LLMMessage(**d)
+
+
+def _request_from_save(d: dict) -> LLMBatchRequest:
+    return LLMBatchRequest(
+        Messages=[_message_from_save(m) for m in d["Messages"]],
+        Custom_Id=d.get("Custom_Id"),
+    )
 
 
 def _schema_ref(schema) -> str | None:
@@ -239,22 +312,29 @@ def _resolve_schema(ref: str | None):
         return None
 
 
+def _read_saved(path: Path):
+    """``(header, request_dicts)`` from a saved batch file: the job header
+    on line 1, one request per line after."""
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    return json.loads(lines[0]), [json.loads(line) for line in lines[1:]]
+
+
 def load_batch(path, caller: LLMCaller | None = None) -> LLMBatch:
     """Re-attach to a batch job saved with ``LLMBatch.save``.
 
     If ``caller`` is omitted a caller is constructed for the saved model
     name.
     """
-    data = json.loads(Path(path).read_text())
+    header, request_dicts = _read_saved(Path(path))
     if caller is None:
         from .helpers import get_caller
 
-        caller = get_caller(data["model"])
-    requests = [LLMBatchRequest(**r) for r in data["requests"]]
+        caller = get_caller(header["model"])
+    requests = [_request_from_save(r) for r in request_dicts]
     return caller.get_batch(
-        data["batch_id"],
+        header["batch_id"],
         requests,
-        response_schema=_resolve_schema(data.get("response_schema")),
+        response_schema=_resolve_schema(header.get("response_schema")),
     )
 
 
