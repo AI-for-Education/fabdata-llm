@@ -21,8 +21,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .constants import LLM_BATCH_POLL_INTERVAL
+from .constants import (
+    LLM_BATCH_OP_ATTEMPTS,
+    LLM_BATCH_POLL_INTERVAL,
+    LLM_BATCH_RETRY_WAIT,
+)
 from .errors import InvalidProviderResponse, LLMProviderError, provider_error
+from .retry import should_retry
 from .llmtypes import (
     LLMBatchRequest,
     LLMBatchResult,
@@ -32,6 +37,66 @@ from .llmtypes import (
     LLMMessage,
 )
 from .logging_utils import get_logger
+
+
+def _retrying(call):
+    """Run an idempotent batch operation, retrying transient failures."""
+    for i in range(LLM_BATCH_OP_ATTEMPTS):
+        try:
+            return call()
+        except Exception as exc:
+            if i == LLM_BATCH_OP_ATTEMPTS - 1 or not should_retry(exc):
+                raise
+            time.sleep(LLM_BATCH_RETRY_WAIT * (2**i))
+
+
+async def _aretrying(call):
+    """Async ``_retrying``."""
+    for i in range(LLM_BATCH_OP_ATTEMPTS):
+        try:
+            return await call()
+        except Exception as exc:
+            if i == LLM_BATCH_OP_ATTEMPTS - 1 or not should_retry(exc):
+                raise
+            await asyncio.sleep(LLM_BATCH_RETRY_WAIT * (2**i))
+
+
+def _create_batch_safe(create, find_by_tag, tag):
+    """Submit ``create``, using ``tag`` to keep a retry idempotent.
+
+    On a retryable error the submit may have landed server-side with the
+    response lost; when ``find_by_tag`` finds the job it is adopted
+    instead of resubmitting. Without a tag a failure is raised at once —
+    an unmarked create cannot be verified and must not be retried.
+    """
+    for i in range(LLM_BATCH_OP_ATTEMPTS):
+        try:
+            return create()
+        except Exception as exc:
+            if tag is None or not should_retry(exc):
+                raise
+            found = _retrying(find_by_tag)
+            if found is not None:
+                return found
+            if i == LLM_BATCH_OP_ATTEMPTS - 1:
+                raise
+            time.sleep(LLM_BATCH_RETRY_WAIT * (2**i))
+
+
+async def _acreate_batch_safe(create, find_by_tag, tag):
+    """Async ``_create_batch_safe``."""
+    for i in range(LLM_BATCH_OP_ATTEMPTS):
+        try:
+            return await create()
+        except Exception as exc:
+            if tag is None or not should_retry(exc):
+                raise
+            found = await _aretrying(find_by_tag)
+            if found is not None:
+                return found
+            if i == LLM_BATCH_OP_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(LLM_BATCH_RETRY_WAIT * (2**i))
 
 
 class LLMBatchStatus(str, Enum):
@@ -380,19 +445,23 @@ class OpenAIBatch(LLMBatch):
         return _OPENAI_STATUSES.get(status, LLMBatchStatus.PENDING)
 
     def status(self) -> LLMBatchStatus:
-        batch = self.Caller.Client.batches.retrieve(self.Id)
+        batch = _retrying(lambda: self.Caller.Client.batches.retrieve(self.Id))
         return self._map_status(batch.status)
 
     async def astatus(self) -> LLMBatchStatus:
-        batch = await self.Caller.AClient.batches.retrieve(self.Id)
+        batch = await _aretrying(
+            lambda: self.Caller.AClient.batches.retrieve(self.Id)
+        )
         return self._map_status(batch.status)
 
     def _file_text(self, file_id: str) -> str:
-        content = self.Caller.Client.files.content(file_id)
+        content = _retrying(lambda: self.Caller.Client.files.content(file_id))
         return content.text
 
     async def _afile_text(self, file_id: str) -> str:
-        content = await self.Caller.AClient.files.content(file_id)
+        content = await _aretrying(
+            lambda: self.Caller.AClient.files.content(file_id)
+        )
         return content.text
 
     def _parse_output_lines(self, text: str) -> dict[str, LLMBatchResult]:
@@ -475,7 +544,7 @@ class OpenAIBatch(LLMBatch):
         return self._ordered(by_id)
 
     def results(self) -> list[LLMBatchResult]:
-        batch = self.Caller.Client.batches.retrieve(self.Id)
+        batch = _retrying(lambda: self.Caller.Client.batches.retrieve(self.Id))
         status = self._map_status(batch.status)
         if status not in _TERMINAL_STATUSES:
             # still running; results are not available yet
@@ -485,7 +554,9 @@ class OpenAIBatch(LLMBatch):
         return self._collect(batch.output_file_id, batch.error_file_id)
 
     async def aresults(self) -> list[LLMBatchResult]:
-        batch = await self.Caller.AClient.batches.retrieve(self.Id)
+        batch = await _aretrying(
+            lambda: self.Caller.AClient.batches.retrieve(self.Id)
+        )
         status = self._map_status(batch.status)
         if status not in _TERMINAL_STATUSES:
             # still running; results are not available yet
@@ -493,10 +564,10 @@ class OpenAIBatch(LLMBatch):
         return await self._acollect(batch.output_file_id, batch.error_file_id)
 
     def cancel(self) -> None:
-        self.Caller.Client.batches.cancel(self.Id)
+        _retrying(lambda: self.Caller.Client.batches.cancel(self.Id))
 
     async def acancel(self) -> None:
-        await self.Caller.AClient.batches.cancel(self.Id)
+        await _aretrying(lambda: self.Caller.AClient.batches.cancel(self.Id))
 
 
 _ANTHROPIC_STATUSES = {
@@ -537,11 +608,11 @@ class AnthropicBatch(LLMBatch):
         return _ANTHROPIC_STATUSES.get(processing_status, LLMBatchStatus.PENDING)
 
     def status(self) -> LLMBatchStatus:
-        batch = self._batches.retrieve(self.Id)
+        batch = _retrying(lambda: self._batches.retrieve(self.Id))
         return self._map_status(batch.processing_status)
 
     async def astatus(self) -> LLMBatchStatus:
-        batch = await self._abatches.retrieve(self.Id)
+        batch = await _aretrying(lambda: self._abatches.retrieve(self.Id))
         return self._map_status(batch.processing_status)
 
     def _result_entry(self, item) -> LLMBatchResult:
@@ -576,22 +647,28 @@ class AnthropicBatch(LLMBatch):
     def results(self) -> list[LLMBatchResult]:
         self._raise_unless_completed(self.status())
         by_id = {}
-        for item in self._batches.results(self.Id):
+        items = _retrying(lambda: list(self._batches.results(self.Id)))
+        for item in items:
             by_id[item.custom_id] = self._result_entry(item)
         return self._ordered(by_id)
 
     async def aresults(self) -> list[LLMBatchResult]:
         self._raise_unless_completed(await self.astatus())
         by_id = {}
-        async for item in await self._abatches.results(self.Id):
+
+        async def fetch():
+            page = await self._abatches.results(self.Id)
+            return [item async for item in page]
+
+        for item in await _aretrying(fetch):
             by_id[item.custom_id] = self._result_entry(item)
         return self._ordered(by_id)
 
     def cancel(self) -> None:
-        self._batches.cancel(self.Id)
+        _retrying(lambda: self._batches.cancel(self.Id))
 
     async def acancel(self) -> None:
-        await self._abatches.cancel(self.Id)
+        await _aretrying(lambda: self._abatches.cancel(self.Id))
 
 
 def _google_status(state) -> LLMBatchStatus:
@@ -613,11 +690,13 @@ class GoogleGenAIBatch(LLMBatch):
     provider = "google"
 
     def status(self) -> LLMBatchStatus:
-        job = self.Caller.Client.batches.get(name=self.Id)
+        job = _retrying(lambda: self.Caller.Client.batches.get(name=self.Id))
         return _google_status(job.state)
 
     async def astatus(self) -> LLMBatchStatus:
-        job = await self.Caller.Client.aio.batches.get(name=self.Id)
+        job = await _aretrying(
+            lambda: self.Caller.Client.aio.batches.get(name=self.Id)
+        )
         return _google_status(job.state)
 
     def _collect(self, dest) -> list[LLMBatchResult]:
@@ -659,7 +738,7 @@ class GoogleGenAIBatch(LLMBatch):
         return self._ordered(by_id)
 
     def results(self) -> list[LLMBatchResult]:
-        job = self.Caller.Client.batches.get(name=self.Id)
+        job = _retrying(lambda: self.Caller.Client.batches.get(name=self.Id))
         status = _google_status(job.state)
         if status not in _TERMINAL_STATUSES:
             # still running; results are not available yet
@@ -669,14 +748,18 @@ class GoogleGenAIBatch(LLMBatch):
         return self._collect(getattr(job, "dest", None))
 
     async def aresults(self) -> list[LLMBatchResult]:
-        job = await self.Caller.Client.aio.batches.get(name=self.Id)
+        job = await _aretrying(
+            lambda: self.Caller.Client.aio.batches.get(name=self.Id)
+        )
         status = _google_status(job.state)
         if status not in _TERMINAL_STATUSES:
             self._raise_unless_completed(status)
         return self._collect(getattr(job, "dest", None))
 
     def cancel(self) -> None:
-        self.Caller.Client.batches.cancel(name=self.Id)
+        _retrying(lambda: self.Caller.Client.batches.cancel(name=self.Id))
 
     async def acancel(self) -> None:
-        await self.Caller.Client.aio.batches.cancel(name=self.Id)
+        await _aretrying(
+            lambda: self.Caller.Client.aio.batches.cancel(name=self.Id)
+        )

@@ -1809,3 +1809,195 @@ def test_load_batch_unresolvable_schema(tmp_path, caplog):
     loaded = load_batch(path, OpenAICaller(DEFAULT_OPENAI_MODEL))
     assert loaded.Response_Schema is None
     assert "could not resolve saved response schema" in caplog.text
+
+
+class _AsyncIter:
+    """Minimal async pager for mocked aio list calls."""
+
+    def __init__(self, items):
+        self._items = items
+
+    def __aiter__(self):
+        async def gen():
+            for i in self._items:
+                yield i
+
+        return gen()
+
+
+def _openai_batch_handle():
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.return_value = SimpleNamespace(id="batch_1")
+    return caller, client, caller.create_batch(_msgs(1))
+
+
+def test_batch_status_retries_transient_errors():
+    """Status checks retry connection/5xx errors instead of failing."""
+    caller, client, batch = _openai_batch_handle()
+    client.batches.retrieve.side_effect = [
+        httpx.ConnectError("lost"),
+        SimpleNamespace(status="completed"),
+    ]
+    with patch("time.sleep"):
+        assert batch.status() is LLMBatchStatus.COMPLETED
+    assert client.batches.retrieve.call_count == 2
+
+    # a non-retryable error is not retried
+    client.batches.retrieve.side_effect = _status_error(400)
+    with pytest.raises(Exception):
+        batch.status()
+    assert client.batches.retrieve.call_count == 3
+
+
+def test_batch_cancel_retries_transient_errors():
+    _, client, batch = _openai_batch_handle()
+    client.batches.cancel.side_effect = [httpx.ConnectError("lost"), None]
+    with patch("time.sleep"):
+        batch.cancel()
+    assert client.batches.cancel.call_count == 2
+
+
+def test_batch_results_retries_file_download():
+    _, client, batch = _openai_batch_handle()
+    client.batches.retrieve.return_value = SimpleNamespace(
+        status="completed", output_file_id="out-1", error_file_id=None
+    )
+    client.files.content.side_effect = [
+        httpx.ConnectError("lost"),
+        SimpleNamespace(text=""),
+    ]
+    with patch("time.sleep"):
+        results = batch.results()
+    assert len(results) == 1
+    assert client.files.content.call_count == 2
+
+
+def test_openai_create_batch_adopts_tagged_batch():
+    """A lost create response: the tagged batch is found via list
+    instead of resubmitting (which would double-bill)."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.side_effect = httpx.ConnectError("lost")
+    client.batches.list.return_value = iter(
+        [SimpleNamespace(id="batch_found", metadata={"tag": "run-1"})]
+    )
+
+    batch = caller.create_batch(_msgs(1), tag="run-1")
+
+    assert batch.Id == "batch_found"
+    client.batches.create.assert_called_once()
+
+
+def test_openai_create_batch_resubmits_when_tag_not_found():
+    """List shows nothing tagged: the submit never landed, so retry."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.side_effect = [
+        httpx.ConnectError("lost"),
+        SimpleNamespace(id="batch_new"),
+    ]
+    client.batches.list.return_value = iter(
+        [SimpleNamespace(id="other", metadata={"tag": "different"})]
+    )
+
+    with patch("time.sleep"):
+        batch = caller.create_batch(_msgs(1), tag="run-1")
+
+    assert batch.Id == "batch_new"
+    assert client.batches.create.call_count == 2
+
+
+def test_openai_create_batch_without_tag_is_not_retried():
+    """An unmarked create cannot be verified — do not blind-retry."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.side_effect = httpx.ConnectError("lost")
+
+    with pytest.raises(httpx.ConnectError):
+        caller.create_batch(_msgs(1))
+
+    client.batches.create.assert_called_once()
+    client.batches.list.assert_not_called()
+
+
+def test_openai_create_batch_unretryable_error_raises():
+    """A 400 on create fails immediately, tagged or not."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    client.files.create.return_value = SimpleNamespace(id="file-1")
+    client.batches.create.side_effect = _status_error(400)
+
+    with pytest.raises(Exception):
+        caller.create_batch(_msgs(1), tag="run-1")
+
+    client.batches.list.assert_not_called()
+
+
+def test_anthropic_create_batch_is_not_retried():
+    """Anthropic batches have no tag channel — a failed create cannot
+    be verified, so it is not retried."""
+    caller = ClaudeCaller(DEFAULT_CLAUDE_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.beta.messages.batches.create.side_effect = (
+        httpx.ConnectError("lost")
+    )
+
+    with pytest.raises(httpx.ConnectError):
+        caller.create_batch(_msgs(1), tag="run-1")
+
+    caller.Client.beta.messages.batches.create.assert_called_once()
+
+
+def test_google_create_batch_adopts_tagged_job():
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    caller.Client.batches.create.side_effect = httpx.ConnectError("lost")
+    caller.Client.batches.list.return_value = iter(
+        [SimpleNamespace(name="batches/9", display_name="run-1")]
+    )
+
+    batch = caller.create_batch(_msgs(1), tag="run-1")
+
+    assert batch.Id == "batches/9"
+    caller.Client.batches.create.assert_called_once()
+
+
+def test_acreate_batch_adopts_tagged_batch():
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    client = _mock_openai_client(caller)
+    caller.AClient = MagicMock()
+    caller.AClient.files.create = AsyncMock(
+        return_value=SimpleNamespace(id="file-1")
+    )
+    caller.AClient.batches.create = AsyncMock(
+        side_effect=httpx.ConnectError("lost")
+    )
+    caller.AClient.batches.list = MagicMock(
+        return_value=_AsyncIter(
+            [SimpleNamespace(id="batch_found", metadata={"tag": "run-1"})]
+        )
+    )
+
+    batch = asyncio.run(caller.acreate_batch(_msgs(1), tag="run-1"))
+
+    assert batch.Id == "batch_found"
+    caller.AClient.batches.create.assert_called_once()
+
+
+def test_astatus_retries_transient_errors():
+    caller, client, batch = _openai_batch_handle()
+    caller.AClient = MagicMock()
+    caller.AClient.batches.retrieve = AsyncMock(
+        side_effect=[
+            httpx.ConnectError("lost"),
+            SimpleNamespace(status="completed"),
+        ]
+    )
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        assert asyncio.run(batch.astatus()) is LLMBatchStatus.COMPLETED
+    assert caller.AClient.batches.retrieve.call_count == 2

@@ -15,3 +15,9 @@ LLM_DEFAULT_MAX_RETRIES = 8
 
 # seconds between status polls when waiting on a provider batch job
 LLM_BATCH_POLL_INTERVAL = 60
+
+# retries for idempotent batch operations (status, results, cancel,
+# file download, and tag-verified creates) — batch create itself is
+# retried only when a tag lets us check whether the submit landed
+LLM_BATCH_OP_ATTEMPTS = 3
+LLM_BATCH_RETRY_WAIT = 1

@@ -9,7 +9,11 @@ from openai.types.chat.chat_completion_token_logprob import (
     ChatCompletionTokenLogprob,
 )
 
-from ..batch import GoogleGenAIBatch
+from ..batch import (
+    GoogleGenAIBatch,
+    _acreate_batch_safe,
+    _create_batch_safe,
+)
 from ..constants import LLM_DEFAULT_MAX_TOKENS
 from ..llmtypes import (
     LLMCallArgNames,
@@ -386,8 +390,12 @@ class GoogleGenAICaller(LLMCaller):
         display_name = display_name or tag
         if display_name is not None:
             create_kwargs["display_name"] = display_name
-        job = self.Client.batches.create(
-            model=self.Model.Api_Model_Name, src=src, **create_kwargs
+        job = _create_batch_safe(
+            lambda: self.Client.batches.create(
+                model=self.Model.Api_Model_Name, src=src, **create_kwargs
+            ),
+            lambda: self._batch_by_tag(display_name),
+            display_name,
         )
         return self.get_batch(job.name, reqs, response_schema)
 
@@ -411,8 +419,12 @@ class GoogleGenAICaller(LLMCaller):
         display_name = display_name or tag
         if display_name is not None:
             create_kwargs["display_name"] = display_name
-        job = await self.Client.aio.batches.create(
-            model=self.Model.Api_Model_Name, src=src, **create_kwargs
+        job = await _acreate_batch_safe(
+            lambda: self.Client.aio.batches.create(
+                model=self.Model.Api_Model_Name, src=src, **create_kwargs
+            ),
+            lambda: self._abatch_by_tag(display_name),
+            display_name,
         )
         return self.get_batch(job.name, reqs, response_schema)
 
@@ -422,6 +434,19 @@ class GoogleGenAICaller(LLMCaller):
         return GoogleGenAIBatch(
             self, batch_id, self._coerce_batch_requests(requests), response_schema
         )
+
+    def _batch_by_tag(self, tag: str):
+        """A job whose display_name matches ``tag``, or ``None``."""
+        for job in self.Client.batches.list():
+            if getattr(job, "display_name", None) == tag:
+                return job
+        return None
+
+    async def _abatch_by_tag(self, tag: str):
+        async for job in self.Client.aio.batches.list():
+            if getattr(job, "display_name", None) == tag:
+                return job
+        return None
 
     def _probe_batch_support(self) -> BatchSupport:
         # iterating fetches the first page; next_page() raises IndexError

@@ -20,7 +20,13 @@ from .tokenizer import (
     tokenize_completions_messages,
 )
 from ..sysutils import deepmerge_dicts
-from ..batch import OpenAIBatch
+from ..batch import (
+    OpenAIBatch,
+    _acreate_batch_safe,
+    _aretrying,
+    _create_batch_safe,
+    _retrying,
+)
 from ..constants import LLM_DEFAULT_MAX_TOKENS
 from ..llmtypes import (
     LLMCaller,
@@ -317,20 +323,26 @@ class OpenAICaller(LLMCaller):
         **kwargs,
     ) -> OpenAIBatch:
         reqs = self._coerce_batch_requests(requests)
-        input_file = self.Client.files.create(
-            file=(
-                "fdllm-batch.jsonl",
-                self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
-                "application/jsonl",
-            ),
-            purpose="batch",
+        input_file = _retrying(
+            lambda: self.Client.files.create(
+                file=(
+                    "fdllm-batch.jsonl",
+                    self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
+                    "application/jsonl",
+                ),
+                purpose="batch",
+            )
         )
         create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
-        batch = self.Client.batches.create(
-            input_file_id=input_file.id,
-            endpoint=self.Batch_Url,
-            completion_window=completion_window,
-            **create_kwargs,
+        batch = _create_batch_safe(
+            lambda: self.Client.batches.create(
+                input_file_id=input_file.id,
+                endpoint=self.Batch_Url,
+                completion_window=completion_window,
+                **create_kwargs,
+            ),
+            lambda: self._batch_by_tag(tag),
+            tag,
         )
         return self.get_batch(batch.id, reqs, response_schema)
 
@@ -344,20 +356,26 @@ class OpenAICaller(LLMCaller):
         **kwargs,
     ) -> OpenAIBatch:
         reqs = self._coerce_batch_requests(requests)
-        input_file = await self.AClient.files.create(
-            file=(
-                "fdllm-batch.jsonl",
-                self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
-                "application/jsonl",
-            ),
-            purpose="batch",
+        input_file = await _aretrying(
+            lambda: self.AClient.files.create(
+                file=(
+                    "fdllm-batch.jsonl",
+                    self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
+                    "application/jsonl",
+                ),
+                purpose="batch",
+            )
         )
         create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
-        batch = await self.AClient.batches.create(
-            input_file_id=input_file.id,
-            endpoint=self.Batch_Url,
-            completion_window=completion_window,
-            **create_kwargs,
+        batch = await _acreate_batch_safe(
+            lambda: self.AClient.batches.create(
+                input_file_id=input_file.id,
+                endpoint=self.Batch_Url,
+                completion_window=completion_window,
+                **create_kwargs,
+            ),
+            lambda: self._abatch_by_tag(tag),
+            tag,
         )
         return self.get_batch(batch.id, reqs, response_schema)
 
@@ -371,6 +389,19 @@ class OpenAICaller(LLMCaller):
             self._batch_output_parser,
             response_schema,
         )
+
+    def _batch_by_tag(self, tag: str):
+        """The most recent account batch whose ``metadata.tag`` matches."""
+        for b in self.Client.batches.list(limit=20):
+            if (getattr(b, "metadata", None) or {}).get("tag") == tag:
+                return b
+        return None
+
+    async def _abatch_by_tag(self, tag: str):
+        async for b in self.AClient.batches.list(limit=20):
+            if (getattr(b, "metadata", None) or {}).get("tag") == tag:
+                return b
+        return None
 
     def _probe_batch_support(self) -> BatchSupport:
         self.Client.batches.list(limit=1)
