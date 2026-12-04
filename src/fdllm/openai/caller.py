@@ -1,4 +1,4 @@
-from typing import List, Any, Optional
+from typing import ClassVar, List, Any, Optional
 from types import GeneratorType
 import json
 import os
@@ -8,9 +8,11 @@ from tempfile import NamedTemporaryFile
 
 from openai import OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI
 from openai.lib._parsing._completions import type_to_response_format_param
+from openai.types import Completion
+from openai.types.chat import ChatCompletion
 from google.auth import default
 from google.auth.transport import requests
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .tokenizer import (
     tokenize_chatgpt_messages,
@@ -18,6 +20,19 @@ from .tokenizer import (
     tokenize_completions_messages,
 )
 from ..sysutils import deepmerge_dicts
+from ..batch import (
+    OpenAIBatch,
+    _acreate_batch_safe,
+    _aretrying,
+    _create_batch_safe,
+    _require_batch_max_tokens,
+    _retrying,
+)
+from ..constants import (
+    LLM_BATCH_OPENAI_MAX_BYTES,
+    LLM_BATCH_OPENAI_MAX_REQUESTS,
+    LLM_DEFAULT_MAX_TOKENS,
+)
 from ..llmtypes import (
     LLMCaller,
     LLMCallArgNames,
@@ -26,6 +41,8 @@ from ..llmtypes import (
     VertexAIModelType,
     AzureOpenAIModelType,
     LLMModelType,
+    LLMBatchRequest,
+    BatchSupport,
     LLMMessage,
     LLMToolCall,
     LLMDocument,
@@ -70,7 +87,25 @@ def _raise_if_provider_error(output, error_meta):
         raise provider_error("Provider returned an error", code=code, **error_meta)
 
 
+# request-option kwargs the SDK accepts but which are not valid in a batch
+# request body
+_BATCH_REQUEST_OPTION_KEYS = frozenset(
+    {"timeout", "extra_headers", "extra_query"}
+)
+
+
 class OpenAICaller(LLMCaller):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    Client: Any
+    AClient: Any
+
+    Supports_Batch: ClassVar[bool] = True
+
+    # the endpoint used in batch request lines and batches.create(); Azure
+    # uses deployment-scoped "/chat/completions", OpenAI "/v1/chat/completions"
+    Batch_Url: str = "/v1/chat/completions"
+    _batch_output_parser: ClassVar = staticmethod(ChatCompletion.model_validate)
+
     def __init__(self, model: str):
         Modtype = LLMModelType.get_type(model)
         model_: LLMModelType = Modtype(Name=model)
@@ -79,9 +114,11 @@ class OpenAICaller(LLMCaller):
         if Modtype in [OpenAIModelType, VertexAIModelType]:
             client = OpenAI(**client_args)
             aclient = AsyncOpenAI(**client_args)
+            batch_url = "/v1/chat/completions"
         elif Modtype in [AzureOpenAIModelType]:
             client = AzureOpenAI(azure_deployment=model, **client_args)
             aclient = AsyncAzureOpenAI(azure_deployment=model, **client_args)
+            batch_url = "/chat/completions"
 
         call_arg_names = LLMCallArgNames(
             Model="model",
@@ -98,6 +135,9 @@ class OpenAICaller(LLMCaller):
             Defaults={},
             Token_Window=model_.Token_Window,
             Token_Limit_Completion=model_.Token_Limit_Completion,
+            Client=client,
+            AClient=aclient,
+            Batch_Url=batch_url,
         )
 
     def format_message(self, message: LLMMessage):
@@ -247,6 +287,150 @@ class OpenAICaller(LLMCaller):
             kwargs["extra_body"] = self.Model.Extra_Body
         return kwargs
 
+    def _batch_request_body(
+        self, messages, max_tokens, response_schema, call_kwargs
+    ) -> dict:
+        kwargs = self._proc_call_args(
+            messages, max_tokens, response_schema, **call_kwargs
+        )
+        body = {
+            key: val
+            for key, val in kwargs.items()
+            if key not in _BATCH_REQUEST_OPTION_KEYS
+        }
+        body.update(body.pop("extra_body", None) or {})
+        return body
+
+    def _batch_jsonl(
+        self, requests: list[LLMBatchRequest], max_tokens, response_schema, kwargs
+    ) -> bytes:
+        if len(requests) > LLM_BATCH_OPENAI_MAX_REQUESTS:
+            raise ValueError(
+                f"OpenAI batches accept at most "
+                f"{LLM_BATCH_OPENAI_MAX_REQUESTS} requests, "
+                f"got {len(requests)}"
+            )
+        payload = "\n".join(
+            json.dumps(
+                {
+                    "custom_id": req.Custom_Id,
+                    "method": "POST",
+                    "url": self.Batch_Url,
+                    "body": self._batch_request_body(
+                        req.Messages, max_tokens, response_schema, kwargs
+                    ),
+                }
+            )
+            for req in requests
+        ).encode("utf-8")
+        if len(payload) > LLM_BATCH_OPENAI_MAX_BYTES:
+            raise ValueError(
+                f"OpenAI batch input exceeds "
+                f"{LLM_BATCH_OPENAI_MAX_BYTES // (1024 * 1024)} MB "
+                f"({len(payload)} bytes)"
+            )
+        return payload
+
+    def create_batch(
+        self,
+        requests,
+        max_tokens=LLM_DEFAULT_MAX_TOKENS,
+        response_schema=None,
+        completion_window: str = "24h",
+        tag: str | None = None,
+        **kwargs,
+    ) -> OpenAIBatch:
+        _require_batch_max_tokens(max_tokens)
+        reqs = self._coerce_batch_requests(requests)
+        input_file = _retrying(
+            lambda: self.Client.files.create(
+                file=(
+                    "fdllm-batch.jsonl",
+                    self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
+                    "application/jsonl",
+                ),
+                purpose="batch",
+            )
+        )
+        create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
+        batch = _create_batch_safe(
+            lambda: self.Client.batches.create(
+                input_file_id=input_file.id,
+                endpoint=self.Batch_Url,
+                completion_window=completion_window,
+                **create_kwargs,
+            ),
+            lambda: self._batch_by_tag(tag),
+            tag,
+        )
+        return self.get_batch(batch.id, reqs, response_schema)
+
+    async def acreate_batch(
+        self,
+        requests,
+        max_tokens=LLM_DEFAULT_MAX_TOKENS,
+        response_schema=None,
+        completion_window: str = "24h",
+        tag: str | None = None,
+        **kwargs,
+    ) -> OpenAIBatch:
+        _require_batch_max_tokens(max_tokens)
+        reqs = self._coerce_batch_requests(requests)
+        input_file = await _aretrying(
+            lambda: self.AClient.files.create(
+                file=(
+                    "fdllm-batch.jsonl",
+                    self._batch_jsonl(reqs, max_tokens, response_schema, kwargs),
+                    "application/jsonl",
+                ),
+                purpose="batch",
+            )
+        )
+        create_kwargs = {"metadata": {"tag": tag}} if tag is not None else {}
+        batch = await _acreate_batch_safe(
+            lambda: self.AClient.batches.create(
+                input_file_id=input_file.id,
+                endpoint=self.Batch_Url,
+                completion_window=completion_window,
+                **create_kwargs,
+            ),
+            lambda: self._abatch_by_tag(tag),
+            tag,
+        )
+        return self.get_batch(batch.id, reqs, response_schema)
+
+    def get_batch(
+        self, batch_id: str, requests, response_schema=None
+    ) -> OpenAIBatch:
+        return OpenAIBatch(
+            self,
+            batch_id,
+            self._coerce_batch_requests(requests),
+            self._batch_output_parser,
+            response_schema,
+        )
+
+    def _batch_by_tag(self, tag: str):
+        """The most recent account batch whose ``metadata.tag`` matches."""
+        for b in self.Client.batches.list(limit=20):
+            if (getattr(b, "metadata", None) or {}).get("tag") == tag:
+                return b
+        return None
+
+    async def _abatch_by_tag(self, tag: str):
+        async for b in self.AClient.batches.list(limit=20):
+            if (getattr(b, "metadata", None) or {}).get("tag") == tag:
+                return b
+        return None
+
+    def _probe_batch_support(self) -> BatchSupport:
+        self.Client.batches.list(limit=1)
+        return BatchSupport.SUPPORTED
+
+    async def _aprobe_batch_support(self) -> BatchSupport:
+        await self.AClient.batches.list(limit=1)
+        return BatchSupport.SUPPORTED
+
 
 def _gpt_common_fmt_output(output, latency, model=None):
     if isinstance(output, GeneratorType):
@@ -322,6 +506,9 @@ def _gpt_common_fmt_output(output, latency, model=None):
 class OpenAICompletionsCaller(OpenAICaller):
     """OpenAI Completions API caller that uses the legacy completions endpoint instead of chat completions."""
 
+    Batch_Url: str = "/v1/completions"
+    _batch_output_parser: ClassVar = staticmethod(Completion.model_validate)
+
     def __init__(self, model: str):
         # Get the model type first
         Modtype = LLMModelType.get_type(model)
@@ -351,6 +538,8 @@ class OpenAICompletionsCaller(OpenAICaller):
             Defaults={},
             Token_Window=model_.Token_Window,
             Token_Limit_Completion=model_.Token_Limit_Completion,
+            Client=client,
+            AClient=aclient,
         )
 
     def format_message(self, message: LLMMessage) -> str:

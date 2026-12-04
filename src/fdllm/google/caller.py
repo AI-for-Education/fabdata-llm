@@ -1,5 +1,5 @@
 from types import GeneratorType
-from typing import Any, List, Optional
+from typing import Any, ClassVar, List, Optional
 
 from google import genai
 from pydantic import ConfigDict, BaseModel
@@ -9,7 +9,25 @@ from openai.types.chat.chat_completion_token_logprob import (
     ChatCompletionTokenLogprob,
 )
 
-from ..llmtypes import LLMCallArgNames, LLMCaller, LLMMessage, LLMModelType, LLMToolCall
+from ..batch import (
+    GoogleGenAIBatch,
+    _acreate_batch_safe,
+    _create_batch_safe,
+    _require_batch_max_tokens,
+)
+from ..constants import (
+    LLM_BATCH_GEMINI_MAX_INLINE_BYTES,
+    LLM_DEFAULT_MAX_TOKENS,
+)
+from ..llmtypes import (
+    LLMCallArgNames,
+    LLMCaller,
+    LLMBatchRequest,
+    BatchSupport,
+    LLMMessage,
+    LLMModelType,
+    LLMToolCall,
+)
 from ..tooluse import Tool
 from ..errors import (
     EmptyLLMResponse,
@@ -45,6 +63,8 @@ def _part_type(part) -> str:
 class GoogleGenAICaller(LLMCaller):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     Client: genai.client.Client
+
+    Supports_Batch: ClassVar[bool] = True
 
     def __init__(self, model: str):
         Modtype = LLMModelType.get_type(model)
@@ -340,3 +360,118 @@ class GoogleGenAICaller(LLMCaller):
             model=self.Model.Api_Model_Name,
             contents=self.format_messagelist(messagelist),
         ).total_tokens
+
+    def _batch_inlined_request(
+        self, messages, custom_id, max_tokens, response_schema, call_kwargs
+    ) -> genai.types.InlinedRequest:
+        kwargs = self._proc_call_args(
+            messages, max_tokens, response_schema, **call_kwargs
+        )
+        return genai.types.InlinedRequest(
+            model=kwargs.pop("model", self.Model.Api_Model_Name),
+            contents=kwargs["contents"],
+            config=kwargs.get("config"),
+            metadata={"key": custom_id} if custom_id else None,
+        )
+
+    def create_batch(
+        self,
+        requests,
+        max_tokens=LLM_DEFAULT_MAX_TOKENS,
+        response_schema=None,
+        display_name: str | None = None,
+        tag: str | None = None,
+        **kwargs,
+    ) -> GoogleGenAIBatch:
+        _require_batch_max_tokens(max_tokens)
+        reqs = self._coerce_batch_requests(requests)
+        src = self._batch_src(reqs, max_tokens, response_schema, kwargs)
+        create_kwargs = {}
+        display_name = display_name or tag
+        if display_name is not None:
+            create_kwargs["display_name"] = display_name
+        job = _create_batch_safe(
+            lambda: self.Client.batches.create(
+                model=self.Model.Api_Model_Name, src=src, **create_kwargs
+            ),
+            lambda: self._batch_by_tag(display_name),
+            display_name,
+        )
+        return self.get_batch(job.name, reqs, response_schema)
+
+    async def acreate_batch(
+        self,
+        requests,
+        max_tokens=LLM_DEFAULT_MAX_TOKENS,
+        response_schema=None,
+        display_name: str | None = None,
+        tag: str | None = None,
+        **kwargs,
+    ) -> GoogleGenAIBatch:
+        _require_batch_max_tokens(max_tokens)
+        reqs = self._coerce_batch_requests(requests)
+        src = self._batch_src(reqs, max_tokens, response_schema, kwargs)
+        create_kwargs = {}
+        display_name = display_name or tag
+        if display_name is not None:
+            create_kwargs["display_name"] = display_name
+        job = await _acreate_batch_safe(
+            lambda: self.Client.aio.batches.create(
+                model=self.Model.Api_Model_Name, src=src, **create_kwargs
+            ),
+            lambda: self._abatch_by_tag(display_name),
+            display_name,
+        )
+        return self.get_batch(job.name, reqs, response_schema)
+
+    def _batch_src(self, reqs, max_tokens, response_schema, kwargs):
+        """Build the inlined request list, refusing payloads over the
+        ~20 MB inline limit (there is no file-based batch input here)."""
+        src = [
+            self._batch_inlined_request(
+                req.Messages, req.Custom_Id, max_tokens, response_schema, kwargs
+            )
+            for req in reqs
+        ]
+        size = sum(len(r.model_dump_json()) for r in src)
+        if size > LLM_BATCH_GEMINI_MAX_INLINE_BYTES:
+            raise ValueError(
+                f"Gemini inlined batch payloads must stay under ~"
+                f"{LLM_BATCH_GEMINI_MAX_INLINE_BYTES // (1024 * 1024)} MB, "
+                f"got {size} bytes over {len(src)} requests"
+            )
+        return src
+
+    def get_batch(
+        self, batch_id: str, requests, response_schema=None
+    ) -> GoogleGenAIBatch:
+        return GoogleGenAIBatch(
+            self, batch_id, self._coerce_batch_requests(requests), response_schema
+        )
+
+    def _batch_by_tag(self, tag: str):
+        """A job whose display_name matches ``tag``, or ``None``."""
+        for job in self.Client.batches.list():
+            if getattr(job, "display_name", None) == tag:
+                return job
+        return None
+
+    async def _abatch_by_tag(self, tag: str):
+        async for job in self.Client.aio.batches.list():
+            if getattr(job, "display_name", None) == tag:
+                return job
+        return None
+
+    def _probe_batch_support(self) -> BatchSupport:
+        # iterating fetches the first page; next_page() raises IndexError
+        # on an empty result
+        next(iter(self.Client.batches.list()), None)
+        return BatchSupport.SUPPORTED
+
+    async def _aprobe_batch_support(self) -> BatchSupport:
+        pager = self.Client.aio.batches.list()
+        try:
+            await pager.__anext__()
+        except StopAsyncIteration:
+            pass
+        return BatchSupport.SUPPORTED

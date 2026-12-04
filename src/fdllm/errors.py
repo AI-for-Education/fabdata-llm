@@ -167,10 +167,11 @@ def provider_error(message: str, code: Any = None, **kwargs) -> LLMProviderError
 
     The code is read as an HTTP status code; a missing or non-integer code is retried.
     """
+    details = kwargs.pop("details", None) or {}
     code = code if isinstance(code, int) and not isinstance(code, bool) else None
     rejected = code is not None and not is_retryable_status(code)
     error_cls = LLMProviderRejected if rejected else LLMProviderError
-    return error_cls(message, details={"code": code}, **kwargs)
+    return error_cls(message, details={"code": code, **details}, **kwargs)
 
 
 class LLMResponseModelNameMismatch(LLMResponseError):
@@ -203,3 +204,26 @@ def ensure_nonempty(msg, **error_meta):
 
 def is_retryable_response_error(exc: BaseException) -> bool:
     return isinstance(exc, LLMResponseError) and exc.retryable
+
+
+def classify_probe_error(exc: BaseException) -> str:
+    """Classify a failed read-only probe (e.g. a batch list call) by HTTP
+    status into ``"supported"``, ``"unsupported"`` or ``"unknown"``.
+
+    404/405/501 mean the provider has no such route. 400/403 mean the
+    request was routed and understood — submitting may still fail for auth
+    or quota. 401 means the key was rejected, which on auth-first providers
+    happens before routing and says nothing about the route — inconclusive,
+    like 5xx and connection errors.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        # google-genai's APIError carries .code instead
+        status = getattr(exc, "code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        return "unknown"
+    if status in (400, 403):
+        return "supported"
+    if status in (404, 405, 501):
+        return "unsupported"
+    return "unknown"
