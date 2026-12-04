@@ -39,6 +39,17 @@ from .llmtypes import (
 from .logging_utils import get_logger
 
 
+def _require_batch_max_tokens(max_tokens):
+    """Batch APIs need an explicit token budget: Anthropic rejects requests
+    without max_tokens and a null ``max_tokens`` would silently land in
+    each request body — refuse it up front, before the submit."""
+    if max_tokens is None or max_tokens <= 0:
+        raise ValueError(
+            "batch mode requires an explicit max_tokens, "
+            f"got {max_tokens!r}"
+        )
+
+
 def _retrying(call):
     """Run an idempotent batch operation, retrying transient failures."""
     for i in range(LLM_BATCH_OP_ATTEMPTS):

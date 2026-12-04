@@ -9,7 +9,7 @@ from anthropic import Anthropic, AsyncAnthropic
 from anthropic.types.beta import BetaThinkingBlock, BetaToolUseBlock, BetaTextBlock
 from pydantic import BaseModel, ConfigDict
 
-from ..batch import AnthropicBatch
+from ..batch import AnthropicBatch, _require_batch_max_tokens
 from ..constants import LLM_DEFAULT_MAX_TOKENS
 from ..llmtypes import (
     LLMCaller,
@@ -398,6 +398,7 @@ class ClaudeCaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> AnthropicBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         batch = self.Client.beta.messages.batches.create(
             **self._batch_create_kwargs(
@@ -414,6 +415,7 @@ class ClaudeCaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> AnthropicBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         batch = await self.AClient.beta.messages.batches.create(
             **self._batch_create_kwargs(

@@ -13,6 +13,7 @@ from ..batch import (
     GoogleGenAIBatch,
     _acreate_batch_safe,
     _create_batch_safe,
+    _require_batch_max_tokens,
 )
 from ..constants import LLM_DEFAULT_MAX_TOKENS
 from ..llmtypes import (
@@ -379,6 +380,7 @@ class GoogleGenAICaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> GoogleGenAIBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         src = [
             self._batch_inlined_request(
@@ -408,6 +410,7 @@ class GoogleGenAICaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> GoogleGenAIBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         src = [
             self._batch_inlined_request(

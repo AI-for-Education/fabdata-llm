@@ -25,6 +25,7 @@ from ..batch import (
     _acreate_batch_safe,
     _aretrying,
     _create_batch_safe,
+    _require_batch_max_tokens,
     _retrying,
 )
 from ..constants import LLM_DEFAULT_MAX_TOKENS
@@ -322,6 +323,7 @@ class OpenAICaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> OpenAIBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         input_file = _retrying(
             lambda: self.Client.files.create(
@@ -355,6 +357,7 @@ class OpenAICaller(LLMCaller):
         tag: str | None = None,
         **kwargs,
     ) -> OpenAIBatch:
+        _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
         input_file = await _aretrying(
             lambda: self.AClient.files.create(

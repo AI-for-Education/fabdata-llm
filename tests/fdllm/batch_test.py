@@ -2001,3 +2001,22 @@ def test_astatus_retries_transient_errors():
     with patch("asyncio.sleep", new_callable=AsyncMock):
         assert asyncio.run(batch.astatus()) is LLMBatchStatus.COMPLETED
     assert caller.AClient.batches.retrieve.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        OpenAICaller(DEFAULT_OPENAI_MODEL),
+        ClaudeCaller(DEFAULT_CLAUDE_MODEL),
+        GoogleGenAICaller(DEFAULT_GEMINI_MODEL),
+    ],
+    ids=["openai", "anthropic", "google"],
+)
+@pytest.mark.parametrize("bad_tokens", [None, 0, -1], ids=["none", "zero", "neg"])
+def test_create_batch_requires_max_tokens(caller, bad_tokens):
+    """max_tokens must be explicit in batch mode — a null lands in each
+    request body and fails provider-side instead of up front."""
+    with pytest.raises(ValueError, match="max_tokens"):
+        caller.create_batch(_msgs(1), max_tokens=bad_tokens)
+    with pytest.raises(ValueError, match="max_tokens"):
+        asyncio.run(caller.acreate_batch(_msgs(1), max_tokens=bad_tokens))
