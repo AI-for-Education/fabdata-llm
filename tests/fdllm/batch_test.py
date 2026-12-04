@@ -920,6 +920,21 @@ def test_google_batch_results_raise_when_not_completed():
 # ===== Duplicate Custom_Id =====
 
 
+@pytest.mark.parametrize(
+    "bad_id",
+    ["has space", "has.dot", "has:colon", "bad!", "x" * 65, "", "ünïcode"],
+    ids=["space", "dot", "colon", "bang", "too_long", "empty", "unicode"],
+)
+def test_custom_id_format_enforced(bad_id):
+    """A Custom_Id outside ^[a-zA-Z0-9_-]{1,64}$ fails at construction,
+    not at batch creation on the provider."""
+    with pytest.raises(ValueError, match="Custom_Id"):
+        LLMBatchRequest(
+            Messages=[LLMMessage(Role="user", Message="hi")],
+            Custom_Id=bad_id,
+        )
+
+
 def test_coerce_batch_requests_duplicate_ids_raise():
     caller = FakeCaller()
 

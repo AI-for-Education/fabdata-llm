@@ -345,6 +345,19 @@ class LLMBatchRequest(BaseModel):
     def _single_message_to_list(cls, v):
         return [v] if isinstance(v, LLMMessage) else v
 
+    @field_validator("Custom_Id")
+    @classmethod
+    def _custom_id_format(cls, v):
+        # Anthropic requires ^[a-zA-Z0-9_-]{1,64}$ and rejects the whole
+        # batch at creation otherwise; the strictest rule the providers
+        # share, enforced here so a bad id fails fast instead of at submit
+        if v is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", v):
+            raise ValueError(
+                f"Custom_Id {v!r} is invalid: provider batch APIs require "
+                "^[a-zA-Z0-9_-]{1,64}$"
+            )
+        return v
+
     model_config = {"arbitrary_types_allowed": True}
 
 
