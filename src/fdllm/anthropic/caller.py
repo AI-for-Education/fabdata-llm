@@ -10,7 +10,11 @@ from anthropic.types.beta import BetaThinkingBlock, BetaToolUseBlock, BetaTextBl
 from pydantic import BaseModel, ConfigDict
 
 from ..batch import AnthropicBatch, _require_batch_max_tokens
-from ..constants import LLM_DEFAULT_MAX_TOKENS
+from ..constants import (
+    LLM_BATCH_ANTHROPIC_MAX_BYTES,
+    LLM_BATCH_ANTHROPIC_MAX_REQUESTS,
+    LLM_DEFAULT_MAX_TOKENS,
+)
 from ..llmtypes import (
     LLMCaller,
     LLMCallArgNames,
@@ -367,10 +371,17 @@ class ClaudeCaller(LLMCaller):
     def _batch_create_kwargs(
         self, requests, max_tokens, response_schema, tag, kwargs
     ):
+        if len(requests) > LLM_BATCH_ANTHROPIC_MAX_REQUESTS:
+            raise ValueError(
+                f"Anthropic batches accept at most "
+                f"{LLM_BATCH_ANTHROPIC_MAX_REQUESTS} requests, "
+                f"got {len(requests)}"
+            )
         # merge "betas" (from kwargs or Model.Call_Args) into the
         # create-level betas argument; remaining kwargs are call args
         betas = list(kwargs.pop("betas", None) or [])
         batch_requests = []
+        size = 0
         for req in requests:
             params, req_betas = self._batch_request_params(
                 req.Messages, max_tokens, response_schema, kwargs
@@ -384,7 +395,15 @@ class ClaudeCaller(LLMCaller):
             for beta in req_betas:
                 if beta not in betas:
                     betas.append(beta)
-            batch_requests.append({"custom_id": req.Custom_Id, "params": params})
+            entry = {"custom_id": req.Custom_Id, "params": params}
+            size += len(json.dumps(entry))
+            batch_requests.append(entry)
+        if size > LLM_BATCH_ANTHROPIC_MAX_BYTES:
+            raise ValueError(
+                f"Anthropic batch payload exceeds "
+                f"{LLM_BATCH_ANTHROPIC_MAX_BYTES // (1024 * 1024)} MB "
+                f"({size} bytes)"
+            )
         out = {"requests": batch_requests}
         if betas:
             out["betas"] = betas

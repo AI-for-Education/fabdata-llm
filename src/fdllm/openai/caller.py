@@ -28,7 +28,11 @@ from ..batch import (
     _require_batch_max_tokens,
     _retrying,
 )
-from ..constants import LLM_DEFAULT_MAX_TOKENS
+from ..constants import (
+    LLM_BATCH_OPENAI_MAX_BYTES,
+    LLM_BATCH_OPENAI_MAX_REQUESTS,
+    LLM_DEFAULT_MAX_TOKENS,
+)
 from ..llmtypes import (
     LLMCaller,
     LLMCallArgNames,
@@ -300,7 +304,13 @@ class OpenAICaller(LLMCaller):
     def _batch_jsonl(
         self, requests: list[LLMBatchRequest], max_tokens, response_schema, kwargs
     ) -> bytes:
-        return "\n".join(
+        if len(requests) > LLM_BATCH_OPENAI_MAX_REQUESTS:
+            raise ValueError(
+                f"OpenAI batches accept at most "
+                f"{LLM_BATCH_OPENAI_MAX_REQUESTS} requests, "
+                f"got {len(requests)}"
+            )
+        payload = "\n".join(
             json.dumps(
                 {
                     "custom_id": req.Custom_Id,
@@ -313,6 +323,13 @@ class OpenAICaller(LLMCaller):
             )
             for req in requests
         ).encode("utf-8")
+        if len(payload) > LLM_BATCH_OPENAI_MAX_BYTES:
+            raise ValueError(
+                f"OpenAI batch input exceeds "
+                f"{LLM_BATCH_OPENAI_MAX_BYTES // (1024 * 1024)} MB "
+                f"({len(payload)} bytes)"
+            )
+        return payload
 
     def create_batch(
         self,

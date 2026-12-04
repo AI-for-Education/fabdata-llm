@@ -2020,3 +2020,42 @@ def test_create_batch_requires_max_tokens(caller, bad_tokens):
         caller.create_batch(_msgs(1), max_tokens=bad_tokens)
     with pytest.raises(ValueError, match="max_tokens"):
         asyncio.run(caller.acreate_batch(_msgs(1), max_tokens=bad_tokens))
+
+
+def test_openai_create_batch_limits(monkeypatch):
+    """OpenAI refuses >50k requests or a >200 MB input file up front."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    _mock_openai_client(caller)
+    monkeypatch.setattr("fdllm.openai.caller.LLM_BATCH_OPENAI_MAX_REQUESTS", 2)
+    with pytest.raises(ValueError, match="requests"):
+        caller.create_batch(_msgs(3))
+
+    monkeypatch.setattr("fdllm.openai.caller.LLM_BATCH_OPENAI_MAX_BYTES", 100)
+    with pytest.raises(ValueError, match="exceeds"):
+        caller.create_batch(_msgs(1))
+
+
+def test_anthropic_create_batch_limits(monkeypatch):
+    caller = ClaudeCaller(DEFAULT_CLAUDE_MODEL)
+    caller.Client = MagicMock()
+    monkeypatch.setattr(
+        "fdllm.anthropic.caller.LLM_BATCH_ANTHROPIC_MAX_REQUESTS", 1
+    )
+    with pytest.raises(ValueError, match="requests"):
+        caller.create_batch(_msgs(2))
+
+    monkeypatch.setattr(
+        "fdllm.anthropic.caller.LLM_BATCH_ANTHROPIC_MAX_BYTES", 10
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        caller.create_batch(_msgs(1))
+
+
+def test_google_create_batch_inline_size_limit(monkeypatch):
+    caller = GoogleGenAICaller(DEFAULT_GEMINI_MODEL)
+    caller.Client = MagicMock()
+    monkeypatch.setattr(
+        "fdllm.google.caller.LLM_BATCH_GEMINI_MAX_INLINE_BYTES", 10
+    )
+    with pytest.raises(ValueError, match="inlined"):
+        caller.create_batch(_msgs(1))

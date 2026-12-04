@@ -21,3 +21,10 @@ LLM_BATCH_POLL_INTERVAL = 60
 # retried only when a tag lets us check whether the submit landed
 LLM_BATCH_OP_ATTEMPTS = 3
 LLM_BATCH_RETRY_WAIT = 1
+
+# provider batch submission limits, checked at create time
+LLM_BATCH_OPENAI_MAX_REQUESTS = 50_000
+LLM_BATCH_OPENAI_MAX_BYTES = 200 * 1024 * 1024  # 200 MB input file
+LLM_BATCH_ANTHROPIC_MAX_REQUESTS = 100_000
+LLM_BATCH_ANTHROPIC_MAX_BYTES = 256 * 1024 * 1024  # 256 MB
+LLM_BATCH_GEMINI_MAX_INLINE_BYTES = 20 * 1024 * 1024  # ~20 MB inlined requests

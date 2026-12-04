@@ -15,7 +15,10 @@ from ..batch import (
     _create_batch_safe,
     _require_batch_max_tokens,
 )
-from ..constants import LLM_DEFAULT_MAX_TOKENS
+from ..constants import (
+    LLM_BATCH_GEMINI_MAX_INLINE_BYTES,
+    LLM_DEFAULT_MAX_TOKENS,
+)
 from ..llmtypes import (
     LLMCallArgNames,
     LLMCaller,
@@ -382,12 +385,7 @@ class GoogleGenAICaller(LLMCaller):
     ) -> GoogleGenAIBatch:
         _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
-        src = [
-            self._batch_inlined_request(
-                req.Messages, req.Custom_Id, max_tokens, response_schema, kwargs
-            )
-            for req in reqs
-        ]
+        src = self._batch_src(reqs, max_tokens, response_schema, kwargs)
         create_kwargs = {}
         display_name = display_name or tag
         if display_name is not None:
@@ -412,12 +410,7 @@ class GoogleGenAICaller(LLMCaller):
     ) -> GoogleGenAIBatch:
         _require_batch_max_tokens(max_tokens)
         reqs = self._coerce_batch_requests(requests)
-        src = [
-            self._batch_inlined_request(
-                req.Messages, req.Custom_Id, max_tokens, response_schema, kwargs
-            )
-            for req in reqs
-        ]
+        src = self._batch_src(reqs, max_tokens, response_schema, kwargs)
         create_kwargs = {}
         display_name = display_name or tag
         if display_name is not None:
@@ -430,6 +423,24 @@ class GoogleGenAICaller(LLMCaller):
             display_name,
         )
         return self.get_batch(job.name, reqs, response_schema)
+
+    def _batch_src(self, reqs, max_tokens, response_schema, kwargs):
+        """Build the inlined request list, refusing payloads over the
+        ~20 MB inline limit (there is no file-based batch input here)."""
+        src = [
+            self._batch_inlined_request(
+                req.Messages, req.Custom_Id, max_tokens, response_schema, kwargs
+            )
+            for req in reqs
+        ]
+        size = sum(len(r.model_dump_json()) for r in src)
+        if size > LLM_BATCH_GEMINI_MAX_INLINE_BYTES:
+            raise ValueError(
+                f"Gemini inlined batch payloads must stay under ~"
+                f"{LLM_BATCH_GEMINI_MAX_INLINE_BYTES // (1024 * 1024)} MB, "
+                f"got {size} bytes over {len(src)} requests"
+            )
+        return src
 
     def get_batch(
         self, batch_id: str, requests, response_schema=None
