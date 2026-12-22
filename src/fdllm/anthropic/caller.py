@@ -9,7 +9,8 @@ from anthropic import Anthropic, AsyncAnthropic
 from anthropic.types.beta import BetaThinkingBlock, BetaToolUseBlock, BetaTextBlock
 from pydantic import BaseModel, ConfigDict
 
-from ..batch import AnthropicBatch, _require_batch_max_tokens
+from .batch import AnthropicBatch
+from ..batch import _require_batch_max_tokens
 from ..constants import (
     LLM_BATCH_ANTHROPIC_MAX_BYTES,
     LLM_BATCH_ANTHROPIC_MAX_REQUESTS,

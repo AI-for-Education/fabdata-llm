@@ -875,15 +875,15 @@ def test_google_create_batch_tag():
         name="batches/123"
     )
 
-    # the unified `tag` name maps to display_name
+    # the unified `tag` name maps to the job config's display_name
     caller.create_batch(_msgs(1), tag="eval-run-42")
     _, kwargs = caller.Client.batches.create.call_args
-    assert kwargs["display_name"] == "eval-run-42"
+    assert kwargs["config"].display_name == "eval-run-42"
 
     # native display_name still works and wins over tag
     caller.create_batch(_msgs(1), display_name="native", tag="ignored")
     _, kwargs = caller.Client.batches.create.call_args
-    assert kwargs["display_name"] == "native"
+    assert kwargs["config"].display_name == "native"
 
 
 def test_google_batch_results():
@@ -928,6 +928,16 @@ def test_google_batch_results():
 @pytest.mark.parametrize(
     "code, expected_cls, retryable",
     [
+        # gRPC codes (0-16): DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED,
+        # ABORTED, INTERNAL, UNAVAILABLE are transient
+        (4, LLMProviderError, True),
+        (8, LLMProviderError, True),
+        (10, LLMProviderError, True),
+        (13, LLMProviderError, True),
+        (14, LLMProviderError, True),
+        (3, LLMProviderRejected, False),
+        (7, LLMProviderRejected, False),
+        # anything else is read as an HTTP status
         (429, LLMProviderError, True),
         (503, LLMProviderError, True),
         (400, LLMProviderRejected, False),
@@ -1423,6 +1433,36 @@ def test_openai_error_line_status_code_decides_retryable(
                 "status_code": status_code,
                 "body": {"error": {"message": "failed"}},
             },
+        }
+    )
+    err = batch._parse_output_lines(text)["req-0"].Error
+    assert type(err) is expected_cls
+    assert err.retryable is retryable
+
+
+@pytest.mark.parametrize(
+    "status_code, code, expected_cls, retryable",
+    [
+        # status wins: an unlisted code must not resurrect a dead request
+        (400, "server_error", LLMProviderRejected, False),
+        # and a permanent-looking code must not veto a retryable status
+        (500, "invalid_prompt", LLMProviderError, True),
+    ],
+)
+def test_openai_error_line_status_beats_code(
+    status_code, code, expected_cls, retryable
+):
+    """When a line has both an HTTP status and an error code, the status
+    decides retryability — the code is only a fallback."""
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    caller.Client = MagicMock()
+    batch = caller.get_batch("batch_1", _msgs(1))
+
+    text = json.dumps(
+        {
+            "custom_id": "req-0",
+            "response": {"status_code": status_code},
+            "error": {"code": code, "message": "failed"},
         }
     )
     err = batch._parse_output_lines(text)["req-0"].Error

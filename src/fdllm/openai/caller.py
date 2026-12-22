@@ -20,8 +20,8 @@ from .tokenizer import (
     tokenize_completions_messages,
 )
 from ..sysutils import deepmerge_dicts
+from .batch import OpenAIBatch
 from ..batch import (
-    OpenAIBatch,
     _acreate_batch_safe,
     _aretrying,
     _create_batch_safe,

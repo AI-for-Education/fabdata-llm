@@ -9,8 +9,8 @@ from openai.types.chat.chat_completion_token_logprob import (
     ChatCompletionTokenLogprob,
 )
 
+from .batch import GoogleGenAIBatch
 from ..batch import (
-    GoogleGenAIBatch,
     _acreate_batch_safe,
     _create_batch_safe,
     _require_batch_max_tokens,
@@ -389,7 +389,9 @@ class GoogleGenAICaller(LLMCaller):
         create_kwargs = {}
         display_name = display_name or tag
         if display_name is not None:
-            create_kwargs["display_name"] = display_name
+            create_kwargs["config"] = genai.types.CreateBatchJobConfig(
+                display_name=display_name
+            )
         job = _create_batch_safe(
             lambda: self.Client.batches.create(
                 model=self.Model.Api_Model_Name, src=src, **create_kwargs
@@ -414,7 +416,9 @@ class GoogleGenAICaller(LLMCaller):
         create_kwargs = {}
         display_name = display_name or tag
         if display_name is not None:
-            create_kwargs["display_name"] = display_name
+            create_kwargs["config"] = genai.types.CreateBatchJobConfig(
+                display_name=display_name
+            )
         job = await _acreate_batch_safe(
             lambda: self.Client.aio.batches.create(
                 model=self.Model.Api_Model_Name, src=src, **create_kwargs
