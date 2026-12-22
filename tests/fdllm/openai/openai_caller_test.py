@@ -6,7 +6,7 @@ Tests cover basic functionality, tools, images, special models, and metadata han
 import pytest
 import json
 from types import SimpleNamespace, GeneratorType
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from PIL import Image
 
 from fdllm import OpenAICaller
@@ -996,3 +996,33 @@ def test_azure_caller_uses_same_client_args():
     caller = OpenAICaller("azure-gpt-test")
     assert caller.Func.__self__._client.max_retries == 0
     assert caller.AFunc.__self__._client.max_retries == 0
+
+
+def test_azure_batch_uses_deployment_scoped_url():
+    """Azure batch request lines and endpoint use /chat/completions."""
+    import json as _json
+
+    caller = OpenAICaller("azure-gpt-test")
+    assert caller.Batch_Url == "/chat/completions"
+    caller.Client = MagicMock()
+    caller.Client.files.create.return_value = SimpleNamespace(id="file-1")
+    caller.Client.batches.create.return_value = SimpleNamespace(id="batch_1")
+
+    batch = caller.create_batch(
+        [LLMMessage(Role="user", Message="hi")], max_tokens=10
+    )
+
+    _, file_kwargs = caller.Client.files.create.call_args
+    line = _json.loads(file_kwargs["file"][1].decode())
+    assert line["url"] == "/chat/completions"
+    assert line["body"]["model"] == caller.Model.Api_Model_Name
+
+    _, create_kwargs = caller.Client.batches.create.call_args
+    assert create_kwargs["endpoint"] == "/chat/completions"
+    assert batch.Id == "batch_1"
+
+
+def test_batch_url_is_overridable():
+    caller = OpenAICaller(DEFAULT_OPENAI_MODEL)
+    caller.Batch_Url = "/chat/completions"
+    assert caller.Batch_Url == "/chat/completions"
